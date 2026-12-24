@@ -1,0 +1,967 @@
+(function startYazaApp() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.getRegistrations().then(function (regs) {
+      regs.forEach(function (r) { r.unregister(); });
+    }).catch(function () {});
+  }
+
+  const FIREBASE_API_KEY = "AIzaSyDPxHbo3jobqQUF4mSJNkTqpRVFTK8Tu6U";
+  const PROJECT_ID = "yaza-ai-d5ed4";
+  const idHost = "identitytoolkit." + "googleapis.com";
+  const tokenHost = "securetoken." + "googleapis.com";
+  const fsHost = "firestore." + "googleapis.com";
+  const FENCE = String.fromCharCode(96, 96, 96);
+  const TICK = String.fromCharCode(96);
+
+  const UNLIMITED_EMAILS = new Set([
+    "promisebandeh217@gmail.com",
+    "promisebandeh6@gmail.com"
+  ]);
+  const USER_REQUEST_LIMIT = 50;
+
+  let currentUser = JSON.parse(localStorage.getItem("yaza_fb_user") || "null");
+  let userMemoryNotes = localStorage.getItem("yaza_user_memory") || "";
+  let userPlan = localStorage.getItem("yaza_user_plan") || "Free";
+  let feedbackMap = JSON.parse(localStorage.getItem("yaza_feedback_map") || "{}");
+  let isSignUpMode = false;
+
+  const authScreen = document.getElementById("authScreen");
+  const googleLoginBtn = document.getElementById("googleLoginBtn");
+  const emailAuthForm = document.getElementById("emailAuthForm");
+  const authEmail = document.getElementById("authEmail");
+  const authPass = document.getElementById("authPass");
+  const emailSubmitBtn = document.getElementById("emailSubmitBtn");
+  const toggleAuthMode = document.getElementById("toggleAuthMode");
+  const authError = document.getElementById("authError");
+  const userLabel = document.getElementById("userLabel");
+  const logoutBtn = document.getElementById("logoutBtn");
+  const currentPlanBadge = document.getElementById("currentPlanBadge");
+
+  const sidebar = document.getElementById("sidebar");
+  const sidebarBackdrop = document.getElementById("sidebarBackdrop");
+  const closeSidebarBtn = document.getElementById("closeSidebarBtn");
+  const menuToggle = document.getElementById("menuToggle");
+  const newChatBtn = document.getElementById("newChatBtn");
+  const historyList = document.getElementById("historyList");
+  const chatMenu = document.getElementById("chatMenu");
+  const menuRenameBtn = document.getElementById("menuRenameBtn");
+  const menuDeleteBtn = document.getElementById("menuDeleteBtn");
+
+  const openMemoryBtn = document.getElementById("openMemoryBtn");
+  const memModal = document.getElementById("memModal");
+  const memNotesInput = document.getElementById("memNotesInput");
+  const saveMemBtn = document.getElementById("saveMemBtn");
+  const closeMemBtn = document.getElementById("closeMemBtn");
+
+  const openUpgradeBtn = document.getElementById("openUpgradeBtn");
+  const payModal = document.getElementById("payModal");
+  const closePayBtn = document.getElementById("closePayBtn");
+  const billMonthlyBtn = document.getElementById("billMonthlyBtn");
+  const billYearlyBtn = document.getElementById("billYearlyBtn");
+  const proPrice = document.getElementById("proPrice");
+  const premierPrice = document.getElementById("premierPrice");
+  const selectProBtn = document.getElementById("selectProBtn");
+  const selectPremierBtn = document.getElementById("selectPremierBtn");
+  const checkoutSection = document.getElementById("checkoutSection");
+  const selectedPlanSummary = document.getElementById("selectedPlanSummary");
+  const stripePayBtn = document.getElementById("stripePayBtn");
+  const localPayToggleBtn = document.getElementById("localPayToggleBtn");
+  const localPayBox = document.getElementById("localPayBox");
+  const confirmLocalPayBtn = document.getElementById("confirmLocalPayBtn");
+  const payStatusMsg = document.getElementById("payStatusMsg");
+
+  const chatBox = document.getElementById("chatBox");
+  const chatForm = document.getElementById("chatForm");
+  const userInput = document.getElementById("userInput");
+  const sendBtn = document.getElementById("sendBtn");
+  const attachBtn = document.getElementById("attachBtn");
+  const fileInput = document.getElementById("fileInput");
+  const fileBadge = document.getElementById("fileBadge");
+  const camBtn = document.getElementById("camBtn");
+  const camInput = document.getElementById("camInput");
+  const camModal = document.getElementById("camModal");
+  const camVideo = document.getElementById("camVideo");
+  const snapBtn = document.getElementById("snapBtn");
+  const closeCamBtn = document.getElementById("closeCamBtn");
+  const micBtn = document.getElementById("micBtn");
+  const previewPane = document.getElementById("previewPane");
+  const previewFrame = document.getElementById("previewFrame");
+  const consoleOut = document.getElementById("consoleOut");
+  const previewTitle = document.getElementById("previewTitle");
+  const closePreviewBtn = document.getElementById("closePreviewBtn");
+
+  let sessions = JSON.parse(localStorage.getItem("yaza_sessions") || "[]");
+  let currentId = null;
+  let menuTargetId = null;
+  let attachedFile = null;
+  let attachedImageBase64 = null;
+  let camStream = null;
+  let billingCycle = "monthly";
+  let selectedPlan = "Pro";
+
+  function isUnlimitedUser() {
+    const email = (currentUser && currentUser.email || "").toLowerCase().trim();
+    if (UNLIMITED_EMAILS.has(email)) return true;
+    return /^Pro|^Premier/i.test(userPlan);
+  }
+
+  function getUserUsageKey() {
+    const email = (currentUser && currentUser.email || "guest").toLowerCase().trim();
+    return "yaza_req_count_" + email;
+  }
+
+  function getUsedCount() {
+    return Number(localStorage.getItem(getUserUsageKey()) || "0");
+  }
+
+  function incrementUsedCount() {
+    const next = getUsedCount() + 1;
+    localStorage.setItem(getUserUsageKey(), String(next));
+    updatePlanBadge();
+    return next;
+  }
+
+  function updatePlanBadge() {
+    if (!currentPlanBadge) return;
+    const email = (currentUser && currentUser.email || "").toLowerCase().trim();
+    if (UNLIMITED_EMAILS.has(email)) {
+      currentPlanBadge.style.display = "none";
+      return;
+    }
+    currentPlanBadge.style.display = "inline-block";
+    if (/^Pro|^Premier/i.test(userPlan)) {
+      currentPlanBadge.textContent = userPlan;
+      return;
+    }
+    const left = Math.max(0, USER_REQUEST_LIMIT - getUsedCount());
+    currentPlanBadge.textContent = left + " / " + USER_REQUEST_LIMIT + " Left";
+  }
+
+  async function getValidIdToken() {
+    if (!currentUser) return "";
+    if (currentUser.refreshToken) {
+      try {
+        const r = await fetch("https://" + tokenHost + "/v1/token?key=" + FIREBASE_API_KEY, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: "grant_type=refresh_token&refresh_token=" + encodeURIComponent(currentUser.refreshToken)
+        });
+        if (r.ok) {
+          const d = await r.json();
+          if (d.id_token) {
+            currentUser.idToken = d.id_token;
+            currentUser.refreshToken = d.refresh_token || currentUser.refreshToken;
+            localStorage.setItem("yaza_fb_user", JSON.stringify(currentUser));
+            return currentUser.idToken;
+          }
+        }
+      } catch (e) {}
+    }
+    return currentUser.idToken || "";
+  }
+
+  async function loadCloudData(user) {
+    if (!user || !user.idToken) return;
+    try {
+      const token = await getValidIdToken();
+      const res = await fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + user.uid + "/chats", {
+        headers: { "Authorization": "Bearer " + token }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.documents && data.documents.length) {
+        const cloudSessions = data.documents.map(function (doc) {
+          try { return JSON.parse(doc.fields?.json?.stringValue || "null"); } catch (e) { return null; }
+        }).filter(Boolean).sort(function (a, b) { return Number(b.id) - Number(a.id); });
+        if (cloudSessions.length) {
+          sessions = cloudSessions;
+          currentId = sessions.at(0).id;
+          localStorage.setItem("yaza_sessions", JSON.stringify(sessions));
+          renderSidebar();
+          renderChat();
+        }
+      }
+    } catch (e) {}
+  }
+
+  function applyAuthUser(user) {
+    currentUser = user;
+    if (!user) {
+      localStorage.removeItem("yaza_fb_user");
+      authScreen.style.display = "flex";
+      return;
+    }
+    localStorage.setItem("yaza_fb_user", JSON.stringify(user));
+    authScreen.style.display = "none";
+    authError.textContent = "";
+    userLabel.textContent = user.email || "Signed in";
+    updatePlanBadge();
+    loadCloudData(user);
+  }
+
+  applyAuthUser(currentUser);
+  toggleAuthMode.onclick = function () {
+    isSignUpMode = !isSignUpMode;
+    emailSubmitBtn.textContent = isSignUpMode ? "Create Account" : "Sign In";
+    toggleAuthMode.innerHTML = isSignUpMode ? "Already have an account? <span>Sign in</span>" : "Don't have an account? <span>Create one</span>";
+    authError.textContent = "";
+  };
+
+  googleLoginBtn.onclick = function () {
+    authError.textContent = "Use Email & Password below to sign in or create an account instantly.";
+  };
+
+  emailAuthForm.onsubmit = async function (e) {
+    e.preventDefault();
+    authError.textContent = "Connecting...";
+    emailSubmitBtn.disabled = true;
+    const email = authEmail.value.trim();
+    const password = authPass.value;
+    const endpoint = isSignUpMode ? "accounts:signUp" : "accounts:signInWithPassword";
+    try {
+      let res = await fetch("https://" + idHost + "/v1/" + endpoint + "?key=" + FIREBASE_API_KEY, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email, password: password, returnSecureToken: true })
+      });
+      let data = await res.json();
+      if (!res.ok && !isSignUpMode && data.error?.message === "INVALID_LOGIN_CREDENTIALS") {
+        res = await fetch("https://" + idHost + "/v1/accounts:signUp?key=" + FIREBASE_API_KEY, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: email, password: password, returnSecureToken: true })
+        });
+        data = await res.json();
+      }
+      if (!res.ok) {
+        const msg = data.error?.message || "Authentication failed";
+        throw new Error(msg === "EMAIL_EXISTS" ? "Wrong password for this existing email." : msg);
+      }
+      applyAuthUser({
+        uid: data.localId,
+        email: data.email,
+        idToken: data.idToken,
+        refreshToken: data.refreshToken
+      });
+    } catch (err) {
+      authError.textContent = err.message;
+    } finally {
+      emailSubmitBtn.disabled = false;
+    }
+  };
+
+  logoutBtn.onclick = function () { applyAuthUser(null); };
+
+  function setSidebarOpen(open) {
+    sidebar.classList.toggle("open", open);
+    sidebarBackdrop.classList.toggle("open", open);
+  }
+  menuToggle.onclick = function () { setSidebarOpen(!sidebar.classList.contains("open")); };
+  sidebarBackdrop.onclick = function () { setSidebarOpen(false); };
+  closeSidebarBtn.onclick = function () { setSidebarOpen(false); };
+  document.addEventListener("click", function (e) {
+    if (!chatMenu.contains(e.target) && !e.target.classList.contains("dots-btn")) chatMenu.classList.remove("open");
+  });
+
+  openMemoryBtn.onclick = function () {
+    setSidebarOpen(false);
+    memNotesInput.value = userMemoryNotes;
+    memModal.classList.add("open");
+  };
+  closeMemBtn.onclick = function () { memModal.classList.remove("open"); };
+  saveMemBtn.onclick = function () {
+    userMemoryNotes = memNotesInput.value.trim();
+    localStorage.setItem("yaza_user_memory", userMemoryNotes);
+    memModal.classList.remove("open");
+  };
+
+  currentPlanBadge.onclick = function () { payModal.classList.add("open"); };
+  openUpgradeBtn.onclick = function () { setSidebarOpen(false); payModal.classList.add("open"); };
+  closePayBtn.onclick = function () { payModal.classList.remove("open"); };
+
+  billMonthlyBtn.onclick = function () {
+    billingCycle = "monthly";
+    billMonthlyBtn.classList.add("active");
+    billYearlyBtn.classList.remove("active");
+    proPrice.innerHTML = "MWK 7,000 <span>/ mo ($4)</span>";
+    premierPrice.innerHTML = "MWK 15,000 <span>/ mo ($9)</span>";
+    selectedPlanSummary.textContent = "Selected: Yaza " + selectedPlan + " (Monthly)";
+  };
+
+  billYearlyBtn.onclick = function () {
+    billingCycle = "yearly";
+    billYearlyBtn.classList.add("active");
+    billMonthlyBtn.classList.remove("active");
+    proPrice.innerHTML = "MWK 70,000 <span>/ yr ($40)</span>";
+    premierPrice.innerHTML = "MWK 150,000 <span>/ yr ($90)</span>";
+    selectedPlanSummary.textContent = "Selected: Yaza " + selectedPlan + " (Yearly)";
+  };
+
+  selectProBtn.onclick = function () {
+    selectedPlan = "Pro";
+    checkoutSection.style.display = "flex";
+    selectedPlanSummary.textContent = "Selected: Yaza Pro (" + (billingCycle === "monthly" ? "Monthly" : "Yearly") + ")";
+  };
+
+  selectPremierBtn.onclick = function () {
+    selectedPlan = "Premier";
+    checkoutSection.style.display = "flex";
+    selectedPlanSummary.textContent = "Selected: Yaza Premier (" + (billingCycle === "monthly" ? "Monthly" : "Yearly") + ")";
+  };
+
+  localPayToggleBtn.onclick = function () {
+    localPayBox.classList.toggle("open");
+  };
+
+  stripePayBtn.onclick = async function () {
+    payStatusMsg.textContent = "Connecting to Stripe checkout...";
+    try {
+      const token = await getValidIdToken();
+      const res = await fetch("/.netlify/functions/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+        body: JSON.stringify({ action: "create_checkout", plan: selectedPlan, cycle: billingCycle, email: currentUser ? currentUser.email : "" })
+      });
+      const data = await res.json();
+      if (data.checkoutUrl) {
+        window.open(data.checkoutUrl, "_blank");
+      } else {
+        payStatusMsg.textContent = data.message || "Stripe coming soon. Use Local Mobile Money / Bank below.";
+      }
+    } catch (e) {
+      payStatusMsg.textContent = "Stripe unavailable right now. Use Local Mobile Money / Bank below.";
+    }
+  };
+
+  confirmLocalPayBtn.onclick = function () {
+    const ref = document.getElementById("localTxRef").value.trim();
+    if (ref.length < 4) {
+      payStatusMsg.textContent = "Please enter a valid Transaction ID.";
+      return;
+    }
+    userPlan = selectedPlan;
+    localStorage.setItem("yaza_user_plan", userPlan);
+    updatePlanBadge();
+    payModal.classList.remove("open");
+    appendBubble("✅ **Yaza " + userPlan + "** activated! Ref: " + TICK + ref + TICK + ". Unlimited requests unlocked.", "ai");
+  };
+
+  menuRenameBtn.onclick = function () {
+    chatMenu.classList.remove("open");
+    const t = sessions.find(function (s) { return s.id === menuTargetId; });
+    if (!t) return;
+    const n = prompt("Rename chat:", t.title);
+    if (n && n.trim()) { t.title = n.trim(); saveSessions(); }
+  };
+
+  menuDeleteBtn.onclick = function () {
+    chatMenu.classList.remove("open");
+    const deletedId = menuTargetId;
+    sessions = sessions.filter(function (s) { return s.id !== deletedId; });
+    if (currentUser && deletedId && currentUser.idToken) {
+      fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + currentUser.uid + "/chats/" + deletedId, {
+        method: "DELETE",
+        headers: { "Authorization": "Bearer " + currentUser.idToken }
+      }).catch(function () {});
+    }
+    if (!sessions.length) createSession();
+    else if (currentId === deletedId) currentId = sessions.at(0).id;
+    saveSessions();
+    renderChat();
+  };
+
+  function scrollChatToBottom() {
+    requestAnimationFrame(function () {
+      chatBox.scrollTop = chatBox.scrollHeight;
+    });
+  }
+
+  function saveSessions() {
+    try { localStorage.setItem("yaza_sessions", JSON.stringify(sessions)); } catch (e) {}
+    if (currentUser && currentId && currentUser.idToken) {
+      const active = getCurrentSession();
+      if (active) {
+        fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + currentUser.uid + "/chats/" + active.id, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + currentUser.idToken },
+          body: JSON.stringify({ fields: { json: { stringValue: JSON.stringify(active) }, updatedAt: { integerValue: String(Date.now()) } } })
+        }).catch(function () {});
+      }
+    }
+    renderSidebar();
+  }
+
+  function createSession() {
+    const id = Date.now().toString();
+    sessions.unshift({ id: id, title: "New Chat", messages: new Array(), docContext: null });
+    currentId = id;
+    setSidebarOpen(false);
+    saveSessions();
+    renderChat();
+  }
+
+  function getCurrentSession() {
+    return sessions.find(function (s) { return s.id === currentId; });
+  }
+
+  function renderSidebar() {
+    historyList.innerHTML = "";
+    sessions.forEach(function (s) {
+      const item = document.createElement("div");
+      item.className = "history-item" + (s.id === currentId ? " active" : "");
+      const sp = document.createElement("span");
+      sp.textContent = s.title;
+      item.appendChild(sp);
+      const d = document.createElement("button");
+      d.className = "dots-btn";
+      d.textContent = "⋮";
+      d.onclick = function (e) {
+        e.stopPropagation();
+        menuTargetId = s.id;
+        const r = d.getBoundingClientRect();
+        chatMenu.style.top = (r.bottom + 4) + "px";
+        chatMenu.style.left = Math.min(r.left, window.innerWidth - 140) + "px";
+        chatMenu.classList.add("open");
+      };
+      item.appendChild(d);
+      item.onclick = function () { currentId = s.id; setSidebarOpen(false); renderSidebar(); renderChat(); };
+      historyList.appendChild(item);
+    });
+  }
+  async function saveFeedbackToFirestore(messageText, rating) {
+    try {
+      if (!currentUser || !currentUser.idToken) return;
+      const token = await getValidIdToken();
+      const docId = "fb_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
+      await fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/feedback/" + docId, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + token
+        },
+        body: JSON.stringify({
+          fields: {
+            email: { stringValue: currentUser.email || "unknown" },
+            messageText: { stringValue: String(messageText || "").slice(0, 1000) },
+            rating: { stringValue: rating },
+            time: { stringValue: new Date().toISOString() }
+          }
+        })
+      });
+    } catch (e) {}
+  }
+
+  function createMetaFeedbackBar(msgKey, textToCopyOrShare) {
+    const bar = document.createElement("div");
+    bar.className = "meta-bar";
+
+    const likeBtn = document.createElement("button");
+    likeBtn.type = "button";
+    likeBtn.className = "meta-icon-btn";
+    likeBtn.title = "Good response";
+    likeBtn.textContent = "👍";
+
+    const dislikeBtn = document.createElement("button");
+    dislikeBtn.type = "button";
+    dislikeBtn.className = "meta-icon-btn";
+    dislikeBtn.title = "Bad response";
+    dislikeBtn.textContent = "👎";
+
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "meta-icon-btn";
+    copyBtn.title = "Copy response";
+    copyBtn.textContent = "📋";
+
+    const shareBtn = document.createElement("button");
+    shareBtn.type = "button";
+    shareBtn.className = "meta-icon-btn";
+    shareBtn.title = "Share response";
+    shareBtn.textContent = "🔗";
+
+    const statusTxt = document.createElement("span");
+    statusTxt.className = "meta-feedback-txt";
+
+    function syncVisualState(val) {
+      likeBtn.classList.toggle("liked", val === "like");
+      dislikeBtn.classList.toggle("disliked", val === "dislike");
+      if (val === "like") statusTxt.textContent = "Thanks for your feedback";
+      else if (val === "dislike") statusTxt.textContent = "Thanks, we will improve";
+      else statusTxt.textContent = "";
+    }
+
+    syncVisualState(feedbackMap[msgKey] || "");
+
+    likeBtn.onclick = function () {
+      const next = feedbackMap[msgKey] === "like" ? "" : "like";
+      if (next) feedbackMap[msgKey] = next;
+      else delete feedbackMap[msgKey];
+      localStorage.setItem("yaza_feedback_map", JSON.stringify(feedbackMap));
+      syncVisualState(next);
+      if (next) saveFeedbackToFirestore(textToCopyOrShare, "like");
+    };
+
+    dislikeBtn.onclick = function () {
+      const next = feedbackMap[msgKey] === "dislike" ? "" : "dislike";
+      if (next) feedbackMap[msgKey] = next;
+      else delete feedbackMap[msgKey];
+      localStorage.setItem("yaza_feedback_map", JSON.stringify(feedbackMap));
+      syncVisualState(next);
+      if (next) saveFeedbackToFirestore(textToCopyOrShare, "dislike");
+    };
+
+    copyBtn.onclick = function () {
+      navigator.clipboard.writeText(textToCopyOrShare);
+      statusTxt.textContent = "Copied!";
+      setTimeout(function () { syncVisualState(feedbackMap[msgKey] || ""); }, 1500);
+    };
+
+    shareBtn.onclick = async function () {
+      if (navigator.share) {
+        try {
+          await navigator.share({ title: "Yaza AI", text: textToCopyOrShare });
+          return;
+        } catch (e) {}
+      }
+      navigator.clipboard.writeText(textToCopyOrShare);
+      statusTxt.textContent = "Copied to share!";
+      setTimeout(function () { syncVisualState(feedbackMap[msgKey] || ""); }, 1500);
+    };
+
+    bar.appendChild(likeBtn);
+    bar.appendChild(dislikeBtn);
+    bar.appendChild(copyBtn);
+    bar.appendChild(shareBtn);
+    bar.appendChild(statusTxt);
+    return bar;
+  }
+
+  function formatInlineTicks(str) {
+    const parts = str.split(TICK);
+    if (parts.length < 3) return str;
+    let res = "";
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 1 && i < parts.length - 1) res += "<code>" + parts.at(i) + "</code>";
+      else res += parts.at(i);
+    }
+    return res;
+  }
+
+  function renderSimpleMarkdown(el, md) {
+    const out = new Array();
+    let inCode = false;
+    let inList = false;
+    let rows = new Array();
+
+    const inl = function (s) {
+      const esc = s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+      return formatInlineTicks(esc)
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/\*([^*]+)\*/g, "<em>$1</em>");
+    };
+    const fList = function () { if (inList) { out.push("</ul>"); inList = false; } };
+    const fTbl = function () {
+      if (rows.length) {
+        let t = "<div class='table-wrap'><table><thead><tr>" + rows.at(0).map(function (h) { return "<th>" + inl(h) + "</th>"; }).join("") + "</tr></thead><tbody>";
+        for (let r = 1; r < rows.length; r++) t += "<tr>" + rows.at(r).map(function (c) { return "<td>" + inl(c) + "</td>"; }).join("") + "</tr>";
+        out.push(t + "</tbody></table></div>");
+        rows = new Array();
+      }
+    };
+
+    String(md || "").split("\n").forEach(function (line) {
+      const tm = line.trim();
+      if (tm.startsWith(FENCE)) {
+        fList(); fTbl();
+        if (!inCode) {
+          const lang = tm.slice(3).trim();
+          out.push(lang ? "<pre><code class=\"language-" + lang + "\">" : "<pre><code>");
+        } else {
+          out.push("</code></pre>");
+        }
+        inCode = !inCode;
+        return;
+      }
+      if (inCode) { out.push(line.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;") + "\n"); return; }
+      if (tm === "---" || tm === "***") { fList(); fTbl(); out.push("<hr/>"); return; }
+      if (tm.startsWith("|") && tm.endsWith("|")) {
+        fList();
+        if (tm.includes("---")) return;
+        const cells = tm.split("|");
+        if (cells.at(0) === "") cells.shift();
+        if (cells.at(-1) === "") cells.pop();
+        rows.push(cells.map(function (c) { return c.trim(); }));
+        return;
+      } else fTbl();
+      const hm = line.match(/^(#{1,4})\s+(.*)/);
+      if (hm) { fList(); const l = hm.at(1).length; out.push("<h" + l + ">" + inl(hm.at(2)) + "</h" + l + ">"); return; }
+      const lm = line.match(/^\s*(?:[-*•]|\d+\.)\s+(.*)/);
+      if (lm) { if (!inList) { out.push("<ul>"); inList = true; } out.push("<li>" + inl(lm.at(1)) + "</li>"); return; } else fList();
+      out.push(tm === "" ? "" : "<p>" + inl(line) + "</p>");
+    });
+    fList();
+    fTbl();
+    el.innerHTML = out.join("\n");
+
+    el.querySelectorAll("pre").forEach(function (pre) {
+      const codeEl = pre.querySelector("code");
+      const rawCode = codeEl ? codeEl.textContent : pre.textContent;
+      const langMatch = codeEl ? codeEl.className.match(/language-([a-zA-Z0-9_-]+)/) : null;
+      const langLabel = langMatch ? langMatch.at(1).toUpperCase() : "CODE";
+      const wrap = document.createElement("div");
+      wrap.className = "code-wrap";
+      const head = document.createElement("div");
+      head.className = "code-head";
+      const title = document.createElement("span");
+      title.textContent = langLabel;
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "code-copy-btn";
+      copyBtn.textContent = "Copy";
+      copyBtn.onclick = function () {
+        navigator.clipboard.writeText(rawCode.trimEnd());
+        copyBtn.textContent = "Copied!";
+        setTimeout(function () { copyBtn.textContent = "Copy"; }, 1500);
+      };
+      head.appendChild(title);
+      head.appendChild(copyBtn);
+      pre.parentNode.insertBefore(wrap, pre);
+      wrap.appendChild(head);
+      wrap.appendChild(pre);
+    });
+  }
+
+  function appendBubble(text, sender, scroll, userImg, msgKey) {
+    if (scroll === undefined) scroll = true;
+    const row = document.createElement("div");
+    row.className = "msg-row " + sender;
+    const b = document.createElement("div");
+    b.className = "msg";
+    if (sender === "ai") {
+      renderSimpleMarkdown(b, text);
+    } else {
+      b.textContent = text;
+      if (userImg) {
+        const img = document.createElement("img");
+        img.src = userImg;
+        img.className = "user-upload";
+        b.appendChild(img);
+      }
+    }
+    row.appendChild(b);
+    if (sender === "ai" && msgKey) {
+      row.appendChild(createMetaFeedbackBar(msgKey, text));
+    }
+    chatBox.appendChild(row);
+    if (scroll) scrollChatToBottom();
+    return { row: row, bubble: b };
+  }
+
+  function appendImageBubble(promptText, imageUrl, scroll, msgKey) {
+    if (scroll === undefined) scroll = true;
+    const row = document.createElement("div");
+    row.className = "msg-row ai";
+    const b = document.createElement("div");
+    b.className = "msg";
+
+    const cap = document.createElement("div");
+    cap.style.fontWeight = "600";
+    cap.textContent = promptText;
+    b.appendChild(cap);
+
+    const img = document.createElement("img");
+    img.src = imageUrl;
+    img.className = "gen-img";
+    img.alt = promptText;
+    b.appendChild(img);
+
+    const dlBtn = document.createElement("a");
+    dlBtn.href = imageUrl;
+    dlBtn.download = "Yaza_AI_" + Date.now() + ".png";
+    dlBtn.className = "img-dl-btn";
+    dlBtn.textContent = "⬇ Download Picture";
+    b.appendChild(dlBtn);
+
+    row.appendChild(b);
+    if (msgKey) {
+      row.appendChild(createMetaFeedbackBar(msgKey, "Generated Picture: " + promptText));
+    }
+    chatBox.appendChild(row);
+    if (scroll) scrollChatToBottom();
+  }
+
+  function renderChat() {
+    const s = getCurrentSession();
+    chatBox.innerHTML = "";
+    if (!s || !s.messages.length) {
+      const hero = document.createElement("div");
+      hero.className = "welcome-hero";
+      hero.innerHTML = "<h1>Welcome to Yaza AI</h1><p>Ask anything, generate real AI pictures, analyze photos and documents, or chat in English, Chichewa, Chitumbuka, and Chiyao.</p>";
+      chatBox.appendChild(hero);
+      return;
+    }
+    s.messages.forEach(function (m, idx) {
+      const mKey = s.id + "_" + idx;
+      if (m.imageUrl) {
+        appendImageBubble(m.content, m.imageUrl, false, mKey);
+      } else {
+        appendBubble(m.content, m.role === "user" ? "user" : "ai", false, null, m.role === "assistant" ? mKey : null);
+      }
+    });
+    scrollChatToBottom();
+  }
+
+  function stopCameraStream() {
+    if (camStream) {
+      camStream.getTracks().forEach(function (tr) { tr.stop(); });
+      camStream = null;
+    }
+    camModal.classList.remove("open");
+  }
+
+  camBtn.onclick = async function () {
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      try {
+        camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+        camVideo.srcObject = camStream;
+        camModal.classList.add("open");
+        return;
+      } catch (e) {}
+    }
+    camInput.click();
+  };
+
+  closeCamBtn.onclick = stopCameraStream;
+
+  snapBtn.onclick = function () {
+    const c = document.createElement("canvas");
+    c.width = camVideo.videoWidth || 1280;
+    c.height = camVideo.videoHeight || 720;
+    c.getContext("2d").drawImage(camVideo, 0, 0, c.width, c.height);
+    stopCameraStream();
+    attachedImageBase64 = c.toDataURL("image/jpeg", 0.9);
+    fileBadge.style.display = "block";
+    fileBadge.textContent = "📷 Ready: Captured Photo";
+  };
+
+  camInput.onchange = function (e) {
+    const file = e.target.files && e.target.files.item(0);
+    if (!file) return;
+    const r = new FileReader();
+    r.onload = function () {
+      attachedImageBase64 = r.result;
+      fileBadge.style.display = "block";
+      fileBadge.textContent = "📷 Ready: " + file.name;
+    };
+    r.readAsDataURL(file);
+  };
+
+  attachBtn.onclick = function () { fileInput.click(); };
+  fileInput.onchange = async function (e) {
+    const file = e.target.files && e.target.files.item(0);
+    if (!file) return;
+    fileBadge.style.display = "block";
+    fileBadge.textContent = "📎 Reading " + file.name + "...";
+    if (file.type && file.type.startsWith("image/")) {
+      const r = new FileReader();
+      r.onload = function () {
+        attachedImageBase64 = r.result;
+        fileBadge.textContent = "📎 Ready: " + file.name;
+      };
+      r.readAsDataURL(file);
+    } else {
+      try {
+        attachedFile = { name: file.name, content: await file.text() };
+      } catch (err) {
+        attachedFile = { name: file.name, content: "[Attached file: " + file.name + "]" };
+      }
+      fileBadge.textContent = "📎 Ready: " + file.name;
+    }
+  };
+
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (SR) {
+    const rec = new SR();
+    rec.lang = "en-US";
+    micBtn.onclick = function () {
+      micBtn.classList.add("recording");
+      try { rec.start(); } catch (e) {}
+    };
+    rec.onresult = function (e) {
+      userInput.value = e.results.item(0).item(0).transcript;
+      micBtn.classList.remove("recording");
+    };
+    rec.onerror = function () { micBtn.classList.remove("recording"); };
+    rec.onend = function () { micBtn.classList.remove("recording"); };
+  }
+
+  closePreviewBtn.onclick = function () { previewPane.classList.remove("open"); };
+
+  function extractImagePrompt(text) {
+    const clean = text.trim();
+    if (clean.toLowerCase().startsWith("/imagine ")) return clean.slice(9).trim();
+    const m = clean.match(/^(?:can\s+you\s+|could\s+you\s+|please\s+)?(?:send|show|give\s+me|find|draw|paint|sketch|generate|create|make|design|render)\s+(?:me\s+)?(?:an?\s+|the\s+|some\s+)?(?:real\s+|ai\s+)?(?:image|picture|photo|pic|portrait|illustration|art|artwork|drawing|logo|poster|wallpaper)s?\s*(?:of\s+|for\s+|showing\s+|with\s+)?(.+)/i);
+    if (m && m[1]) return m[1].replace(/[?.!]+$/, "").trim();
+    const directNoun = clean.match(/^(?:an?\s+)?(?:image|picture|photo|pic|portrait|illustration|drawing|logo)\s+(?:of\s+|for\s+|showing\s+)(.+)/i);
+    if (directNoun && directNoun[1]) return directNoun[1].replace(/[?.!]+$/, "").trim();
+    const drawDirect = clean.match(/^(?:can\s+you\s+|please\s+)?(?:draw|paint|sketch)\s+(?:me\s+)?(?:an?\s+)?(.+)/i);
+    if (drawDirect && drawDirect[1]) return drawDirect[1].replace(/[?.!]+$/, "").trim();
+    return null;
+  }
+
+  chatForm.onsubmit = async function (e) {
+    e.preventDefault();
+    if (!currentUser) { authScreen.style.display = "flex"; return; }
+
+    if (!isUnlimitedUser() && getUsedCount() >= USER_REQUEST_LIMIT) {
+      appendBubble("You have reached your **50 free requests** limit. Please upgrade to **Yaza Pro** or **Yaza Premier** for unlimited access!", "ai");
+      payModal.classList.add("open");
+      return;
+    }
+
+    const text = userInput.value.trim();
+    if (!text && !attachedFile && !attachedImageBase64) return;
+
+    const s = getCurrentSession();
+    if (!s.messages.length) {
+      chatBox.innerHTML = "";
+      s.title = (text || (attachedFile ? attachedFile.name : "Photo")).slice(0, 28);
+    }
+
+    const imgPrompt = (!attachedImageBase64 && !attachedFile) ? extractImagePrompt(text) : null;
+    if (imgPrompt) {
+      if (!isUnlimitedUser()) incrementUsedCount();
+      appendBubble(text, "user");
+      s.messages.push({ role: "user", content: text });
+      saveSessions();
+      userInput.value = "";
+      sendBtn.disabled = true;
+
+      const loading = appendBubble("🎨 Generating picture...", "ai");
+      try {
+        const token = await getValidIdToken();
+        const res = await fetch("/.netlify/functions/image", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + token
+          },
+          body: JSON.stringify({ prompt: imgPrompt })
+        });
+        const data = await res.json();
+        if (data.imageUrl) {
+          loading.row.remove();
+          const newIdx = s.messages.length;
+          const mKey = s.id + "_" + newIdx;
+          appendImageBubble(imgPrompt, data.imageUrl, true, mKey);
+          s.messages.push({ role: "assistant", content: imgPrompt, imageUrl: data.imageUrl });
+          saveSessions();
+        } else {
+          loading.bubble.textContent = data.error || "Could not generate picture right now.";
+        }
+      } catch (err) {
+        loading.bubble.textContent = "Image server error: " + err.message;
+      } finally {
+        sendBtn.disabled = false;
+        userInput.focus();
+      }
+      return;
+    }
+
+    let displayMsg = text;
+    if (attachedFile) {
+      s.docContext = { name: attachedFile.name, content: attachedFile.content };
+      displayMsg = (text ? text + "\n" : "") + "📎 " + attachedFile.name;
+      attachedFile = null;
+    }
+    const imgSend = attachedImageBase64;
+    attachedImageBase64 = null;
+    fileBadge.style.display = "none";
+    fileInput.value = "";
+
+    if (!isUnlimitedUser()) incrementUsedCount();
+    appendBubble(displayMsg || "📷 Uploaded photo", "user", true, imgSend);
+    s.messages.push({ role: "user", content: displayMsg || "Analyze this image clearly." });
+    saveSessions();
+    userInput.value = "";
+    sendBtn.disabled = true;
+
+    const pending = appendBubble("Thinking...", "ai");
+    try {
+      const idToken = await getValidIdToken();
+      const payload = JSON.stringify({
+        messages: s.messages,
+        imageBase64: imgSend,
+        docContext: s.docContext || null,
+        userMemory: userMemoryNotes || ""
+      });
+
+      let res = await fetch("/.netlify/functions/chat", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + idToken
+        },
+        body: payload
+      });
+
+      if (res.status >= 500) {
+        await new Promise(function (r) { setTimeout(r, 1200); });
+        res = await fetch("/.netlify/functions/chat", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + idToken
+          },
+          body: payload
+        });
+      }
+
+      if (res.status === 401) {
+        applyAuthUser(null);
+        return;
+      }
+
+      if (!res.ok) {
+        const errTxt = await res.text();
+        pending.bubble.textContent = "Server notice (" + res.status + "): " + (errTxt.slice(0, 140) || "Please tap Send again.");
+        return;
+      }
+
+      const data = await res.json();
+      const reply = data.reply || "No reply.";
+      const newIdx = s.messages.length;
+      const mKey = s.id + "_" + newIdx;
+
+      if (data.imageUrl) {
+        pending.row.remove();
+        appendImageBubble(reply.replace(/\*\*/g, ""), data.imageUrl, true, mKey);
+        s.messages.push({ role: "assistant", content: reply.replace(/\*\*/g, ""), imageUrl: data.imageUrl });
+        saveSessions();
+        return;
+      }
+
+      renderSimpleMarkdown(pending.bubble, reply);
+      pending.row.appendChild(createMetaFeedbackBar(mKey, reply));
+      scrollChatToBottom();
+      s.messages.push({ role: "assistant", content: reply });
+      saveSessions();
+    } catch (err) {
+      const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
+      pending.bubble.textContent = isLocal
+        ? "Backend server offline. Run 'netlify dev' in your terminal."
+        : "Connection interrupted (" + (err.message || "Network error") + "). Check your internet and tap Send again.";
+    } finally {
+      sendBtn.disabled = false;
+      userInput.focus();
+    }
+  };
+
+  newChatBtn.onclick = createSession;
+  if (!sessions.length) createSession();
+  else {
+    currentId = sessions.at(0).id;
+    renderSidebar();
+    renderChat();
+  }
+})();

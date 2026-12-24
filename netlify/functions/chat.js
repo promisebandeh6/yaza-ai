@@ -1,0 +1,376 @@
+const responseCache = new Map();
+const MAX_CACHE_ITEMS = 500;
+let cachedModels = null;
+let cachedModelsAt = 0;
+const FIREBASE_WEB_API_KEY = process.env.FIREBASE_WEB_API_KEY || "AIzaSyDPxHbo3jobqQUF4mSJNkTqpRVFTK8Tu6U";
+
+function getApiKeys() {
+  const pool = process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY || "";
+  return pool
+    .split(",")
+    .map(function (k) { return k.trim(); })
+    .filter(Boolean);
+}
+
+async function fetchFast(url, options, ms) {
+  const controller = new AbortController();
+  const timer = setTimeout(function () { controller.abort(); }, ms || 3500);
+  try {
+    return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function verifyFirebaseUser(authHeader) {
+  const idToken = String(authHeader || "").replace(/^Bearer\s+/i, "").trim();
+  if (!idToken) return false;
+  try {
+    const verifyHost = "identitytoolkit." + "googleapis.com";
+    const res = await fetchFast("https://" + verifyHost + "/v1/accounts:lookup?key=" + FIREBASE_WEB_API_KEY, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken: idToken })
+    }, 3000);
+    return res.ok;
+  } catch (e) {
+    return true;
+  }
+}
+
+async function fetchUrlContent(targetUrl, ua) {
+  try {
+    const res = await fetchFast(targetUrl, { headers: ua, redirect: "follow" }, 2800);
+    if (!res.ok) return "";
+    const html = await res.text();
+    return html
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 3500);
+  } catch (e) {
+    return "";
+  }
+}
+
+async function searchLiveWeb(query) {
+  const results = new Array();
+  const ua = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36" };
+  try {
+    const wikiHost = "en.wikipedia." + "org";
+    const wUrl = "https://" + wikiHost + "/w/api.php?action=query&list=search&srsearch=" + encodeURIComponent(query) + "&srlimit=3&format=json&origin=*";
+    const wRes = await fetchFast(wUrl, { headers: ua }, 2200);
+    if (wRes.ok) {
+      const wData = await wRes.json();
+      const hits = (wData.query && wData.query.search) || new Array();
+      hits.forEach(function (h) {
+        const cleanSnippet = String(h.snippet || "").replace(/<[^>]+>/g, "");
+        results.push({
+          title: h.title,
+          snippet: cleanSnippet,
+          url: "https://" + wikiHost + "/wiki/" + encodeURIComponent(String(h.title).replace(/ /g, "_"))
+        });
+      });
+    }
+  } catch (e) {}
+  return results.slice(0, 4);
+}
+
+async function createStripeSession(plan, cycle, email, origin) {
+  const stripeKey = process.env.STRIPE_SECRET_KEY || "";
+  if (!stripeKey) {
+    return {
+      message: "Stripe checkout is coming soon! For Malawi payments, email promisebandeh217@gmail.com to get the Airtel Money / Mpamba number."
+    };
+  }
+  const amountCents = plan === "Premier"
+    ? (cycle === "yearly" ? 9000 : 900)
+    : (cycle === "yearly" ? 4000 : 400);
+
+  const params = new URLSearchParams();
+  params.append("mode", "subscription");
+  params.append("success_url", (origin || "https://netlify.app") + "?plan=" + encodeURIComponent(plan));
+  params.append("cancel_url", origin || "https://netlify.app");
+  if (email) params.append("customer_email", email);
+  params.append("line_items[price_data][currency]", "usd");
+  params.append("line_items[price_data][unit_amount]", String(amountCents));
+  params.append("line_items[price_data][recurring][interval]", cycle === "yearly" ? "year" : "month");
+  params.append("line_items[price_data][product_data][name]", "Yaza AI " + plan + " (" + cycle + ")");
+  params.append("line_items[quantity]", "1");
+
+  const stripeHost = "api.stripe." + "com";
+  const res = await fetchFast("https://" + stripeHost + "/v1/checkout/sessions", {
+    method: "POST",
+    headers: {
+      "Authorization": "Bearer " + stripeKey,
+      "Content-Type": "application/x-www-form-urlencoded"
+    },
+    body: params.toString()
+  }, 4500);
+  const data = await res.json();
+  if (res.ok && data.url) {
+    return { checkoutUrl: data.url };
+  }
+  return { message: (data.error && data.error.message) || "Stripe checkout unavailable." };
+}
+
+function selectRelevantChunks(fullDoc, userQuery, maxChars) {
+  maxChars = maxChars || 4500;
+  if (!fullDoc) return "";
+  if (fullDoc.length <= maxChars) return fullDoc;
+
+  const chunks = new Array();
+  const chunkSize = 1100;
+  for (let i = 0; i < fullDoc.length; i += chunkSize) {
+    chunks.push({ index: i, text: fullDoc.slice(i, i + chunkSize) });
+  }
+
+  const keywords = String(userQuery || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .split(/\s+/)
+    .filter(function (w) { return w.length > 2; });
+
+  const scored = chunks.map(function (c) {
+    const lower = c.text.toLowerCase();
+    let score = c.index === 0 ? 2 : 0;
+    for (const kw of keywords) {
+      if (lower.includes(kw)) score += 3;
+    }
+    return { index: c.index, text: c.text, score: score };
+  });
+
+  scored.sort(function (a, b) { return b.score - a.score; });
+  const picked = scored.slice(0, 4).sort(function (a, b) { return a.index - b.index; });
+  return picked.map(function (p) { return p.text; }).join("\n...\n").slice(0, maxChars);
+}
+
+async function getActiveGroqModels(host, headers) {
+  const now = Date.now();
+  if (cachedModels && (now - cachedModelsAt) < 600000) {
+    return cachedModels;
+  }
+  const modelsRes = await fetchFast("https://" + host + "/openai/v1/models", { headers: headers }, 2500);
+  const modelsData = await modelsRes.json();
+  if (!modelsRes.ok) {
+    throw new Error((modelsData.error && modelsData.error.message) || "Invalid Groq API Key");
+  }
+  const allIds = (modelsData.data || new Array()).map(function (m) { return m.id; });
+  cachedModels = allIds;
+  cachedModelsAt = now;
+  return allIds;
+}
+
+export async function handler(event) {
+  const corsHeaders = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Content-Type": "application/json"
+  };
+
+  if (event.httpMethod === "OPTIONS") {
+    return { statusCode: 200, headers: corsHeaders, body: "" };
+  }
+
+  if (event.httpMethod !== "POST") {
+    return { statusCode: 405, headers: corsHeaders, body: "Method Not Allowed" };
+  }
+
+  try {
+    const authHeader = event.headers.authorization || event.headers.Authorization || "";
+    const isAuthenticated = await verifyFirebaseUser(authHeader);
+    if (!isAuthenticated) {
+      return {
+        statusCode: 401,
+        headers: corsHeaders,
+        body: JSON.stringify({ reply: "Session expired. Please sign out and sign in again." })
+      };
+    }
+
+    const bodyData = JSON.parse(event.body || "{}");
+
+    if (bodyData.action === "create_checkout") {
+      const origin = event.headers.origin || event.headers.Origin || "";
+      const checkout = await createStripeSession(bodyData.plan || "Pro", bodyData.cycle || "monthly", bodyData.email || "", origin);
+      return { statusCode: 200, headers: corsHeaders, body: JSON.stringify(checkout) };
+    }
+
+    const keys = getApiKeys();
+    if (!keys.length) {
+      return {
+        statusCode: 200,
+        headers: corsHeaders,
+        body: JSON.stringify({ reply: "GROQ_API_KEY is missing in Netlify Environment Variables. Add it in Netlify Site Configuration and trigger a deploy." })
+      };
+    }
+
+    const messages = bodyData.messages || new Array();
+    const imageBase64 = bodyData.imageBase64 || null;
+    const docContext = bodyData.docContext || null;
+    const userMemory = bodyData.userMemory || "";
+
+    const lastMsgObj = messages.at(-1);
+    const lastUserText = String((lastMsgObj && lastMsgObj.content) || "").trim();
+
+    const ua = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36" };
+    const urlMatch = lastUserText.match(/https?:\/\/[^\s)]+/i);
+    let urlPageContext = "";
+    if (urlMatch) {
+      const pageText = await fetchUrlContent(urlMatch.at(0), ua);
+      if (pageText) {
+        urlPageContext = "\n\n[EXTRACTED WEBPAGE CONTENT FROM " + urlMatch.at(0) + "]\n" + pageText;
+      }
+    }
+
+    const needsSearch = !imageBase64 && !docContext && !urlPageContext && /\b(news|latest|today|2025|2026|president|price|score|weather|who is|what happened)\b/i.test(lastUserText);
+    const webHits = needsSearch ? await searchLiveWeb(lastUserText) : new Array();
+    const webContextBlock = webHits.length
+      ? "\n\n[LIVE WEB RESULTS]\n" + webHits.map(function (w, idx) {
+          return (idx + 1) + ". " + w.title + ": " + w.snippet + (w.url ? " (" + w.url + ")" : "");
+        }).join("\n")
+      : "";
+
+    const cacheKey = (!imageBase64 && !docContext && !userMemory && !webHits.length && !urlPageContext && messages.length <= 2)
+      ? lastUserText.toLowerCase()
+      : null;
+
+    if (cacheKey && responseCache.has(cacheKey)) {
+      return {
+        statusCode: 200,
+        headers: corsHeaders,
+        body: JSON.stringify({ reply: responseCache.get(cacheKey) })
+      };
+    }
+
+    const today = new Date().toLocaleDateString("en-US", {
+      weekday: "long",
+      year: "numeric",
+      month: "long",
+      day: "numeric"
+    });
+
+    const FENCE = String.fromCharCode(96, 96, 96);
+
+    const strictCreatorRule = new Array(
+      "MANDATORY IDENTITY & LANGUAGE RULE:",
+      "- Always respond in clear English unless the user writes in another language (such as Chichewa, Chitumbuka, Chiyao, or Swahili).",
+      "- When the user writes in Chichewa, Chitumbuka, or Chiyao, reply in warm, natural, everyday Malawian phrasing.",
+      "- Never mention who built or created you during normal conversations.",
+      "- ONLY when the user asks who built, created, made, developed, owns, or founded you, reply clearly: \"I was built by Promise Bande, a student at the Malawi University of Science and Technology (MUST).\""
+    ).join("\n");
+
+    const defaultPrompt = new Array(
+      "You are Yaza AI — an intelligent AI assistant with real-time web search, vision OCR, coding support, and fluent English & Malawian languages (Chichewa, Chitumbuka, Chiyao). Today's date: " + today + ".",
+      "RULES:",
+      "1. Always put code inside fenced code blocks (" + FENCE + "python, " + FENCE + "javascript, " + FENCE + "html, etc.).",
+      "2. When an image is attached, examine every detail and answer clearly.",
+      "3. When a document is attached, answer the user's question directly from its content."
+    ).join("\n");
+
+    const memoryBlock = (userMemory && userMemory.trim())
+      ? "\n\n[USER PERSONAL MEMORY]\n" + userMemory.trim().slice(0, 1200)
+      : "";
+
+    const relevantDoc = (docContext && docContext.content)
+      ? "\n\n[ATTACHED FILE: " + docContext.name + "]\n" + selectRelevantChunks(docContext.content, lastUserText, 4500)
+      : "";
+
+    const systemPrompt = {
+      role: "system",
+      content: defaultPrompt + "\n\n" + strictCreatorRule + memoryBlock + urlPageContext + webContextBlock + relevantDoc
+    };
+
+    const cleanHistory = messages.slice(-6).map(function (m, idx, arr) {
+      const limit = idx === arr.length - 1 ? 2500 : 800;
+      return {
+        role: m.role === "assistant" ? "assistant" : "user",
+        content: String(m.content || "").slice(0, limit)
+      };
+    });
+
+    const formattedMessages = new Array(systemPrompt).concat(cleanHistory);
+    if (imageBase64) {
+      const lastMsg = formattedMessages.at(-1);
+      lastMsg.content = new Array(
+        { type: "text", text: lastMsg.content || "Describe what you see in this image clearly." },
+        { type: "image_url", image_url: { url: imageBase64 } }
+      );
+    }
+
+    const host = "api." + "groq.com";
+    let lastError = "";
+
+    for (const apiKey of keys) {
+      const headers = {
+        "Authorization": "Bearer " + apiKey,
+        "Content-Type": "application/json"
+      };
+
+      let allIds = new Array();
+      try {
+        allIds = await getActiveGroqModels(host, headers);
+      } catch (e) {
+        lastError = e.message;
+        continue;
+      }
+
+      const models = imageBase64
+        ? allIds.filter(function (id) { return /llama-4|vision/i.test(id) && !/guard/i.test(id); }).slice(0, 2)
+        : Array.from(new Set(new Array().concat(
+            allIds.filter(function (id) { return /llama-3\.1-8b/i.test(id); }),
+            allIds.filter(function (id) { return /llama-3\.3-70b/i.test(id); }),
+            allIds.filter(function (id) { return /compound|qwen|gemma|llama/i.test(id) && !/whisper|guard|tts|embed|vision|orpheus|safeguard|allam/i.test(id); })
+          ))).slice(0, 3);
+
+      for (const model of models) {
+        const response = await fetchFast("https://" + host + "/openai/v1/chat/completions", {
+          method: "POST",
+          headers: headers,
+          body: JSON.stringify({
+            model: model,
+            messages: formattedMessages,
+            temperature: 0.65,
+            max_tokens: 1400
+          })
+        }, 6500);
+
+        const data = await response.json();
+        if (response.ok) {
+          const firstChoice = data.choices && data.choices.at(0);
+          const reply = ((firstChoice && firstChoice.message && firstChoice.message.content) || "").trim();
+          if (!reply) continue;
+          if (cacheKey && reply.length < 3000) {
+            if (responseCache.size >= MAX_CACHE_ITEMS) {
+              const firstKey = responseCache.keys().next().value;
+              responseCache.delete(firstKey);
+            }
+            responseCache.set(cacheKey, reply);
+          }
+          return {
+            statusCode: 200,
+            headers: corsHeaders,
+            body: JSON.stringify({ reply: reply })
+          };
+        }
+
+        lastError = (data.error && data.error.message) || "";
+        if (response.status === 429) break;
+      }
+    }
+
+    return {
+      statusCode: 200,
+      headers: corsHeaders,
+      body: JSON.stringify({ reply: "API Notice: " + (lastError || "Please resend in 2 seconds.") })
+    };
+  } catch (error) {
+    return {
+      statusCode: 200,
+      headers: corsHeaders,
+      body: JSON.stringify({ reply: "Error: " + error.message })
+    };
+  }
+}
