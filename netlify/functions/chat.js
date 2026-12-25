@@ -12,13 +12,9 @@ function getApiKeys() {
     .filter(Boolean);
 }
 
-function sleep(ms) {
-  return new Promise(function (resolve) { setTimeout(resolve, ms); });
-}
-
 async function fetchFast(url, options, ms) {
   const controller = new AbortController();
-  const timer = setTimeout(function () { controller.abort(); }, ms || 4000);
+  const timer = setTimeout(function () { controller.abort(); }, ms || 4500);
   try {
     return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
   } finally {
@@ -80,6 +76,36 @@ async function searchLiveWeb(query) {
     }
   } catch (e) {}
   return results.slice(0, 3);
+}
+
+async function askCloudflareFallback(formattedMessages) {
+  const accountId = process.env.CLOUDFLARE_ACCOUNT_ID || "";
+  const apiToken = process.env.CLOUDFLARE_API_TOKEN || "";
+  if (!accountId || !apiToken) return null;
+  try {
+    const plainMessages = formattedMessages.map(function (m) {
+      const textContent = Array.isArray(m.content)
+        ? m.content.map(function (c) { return c.text || ""; }).join(" ")
+        : String(m.content || "");
+      return { role: m.role, content: textContent };
+    });
+    const cfHost = "api.cloudflare." + "com";
+    const cfUrl = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/meta/llama-3.1-8b-instruct";
+    const cfRes = await fetchFast(cfUrl, {
+      method: "POST",
+      headers: {
+        "Authorization": "Bearer " + apiToken,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ messages: plainMessages })
+    }, 6500);
+    if (!cfRes.ok) return null;
+    const cfJson = await cfRes.json();
+    const out = cfJson && cfJson.result && cfJson.result.response;
+    return out ? String(out).trim() : null;
+  } catch (e) {
+    return null;
+  }
 }
 
 async function createStripeSession(plan, cycle, email, origin) {
@@ -153,18 +179,24 @@ function selectRelevantChunks(fullDoc, userQuery, maxChars) {
 
 async function getActiveGroqModels(host, headers) {
   const now = Date.now();
-  if (cachedModels && (now - cachedModelsAt) < 600000) {
+  if (cachedModels && cachedModels.length && (now - cachedModelsAt) < 600000) {
     return cachedModels;
   }
-  const modelsRes = await fetchFast("https://" + host + "/openai/v1/models", { headers: headers }, 3000);
-  const modelsData = await modelsRes.json();
-  if (!modelsRes.ok) {
-    throw new Error((modelsData.error && modelsData.error.message) || "Invalid Groq API Key");
-  }
-  const allIds = (modelsData.data || new Array()).map(function (m) { return m.id; });
-  cachedModels = allIds;
-  cachedModelsAt = now;
-  return allIds;
+  try {
+    const modelsRes = await fetchFast("https://" + host + "/openai/v1/models", { headers: headers }, 2500);
+    const modelsData = await modelsRes.json();
+    if (modelsRes.ok && Array.isArray(modelsData.data) && modelsData.data.length) {
+      const allIds = modelsData.data.map(function (m) { return m.id; });
+      cachedModels = allIds;
+      cachedModelsAt = now;
+      return allIds;
+    }
+  } catch (e) {}
+  return new Array(
+    "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
+    "meta-llama/llama-4-scout-17b-16e-instruct"
+  );
 }
 
 export async function handler(event) {
@@ -200,15 +232,6 @@ export async function handler(event) {
       const origin = event.headers.origin || event.headers.Origin || "";
       const checkout = await createStripeSession(bodyData.plan || "Pro", bodyData.cycle || "monthly", bodyData.email || "", origin);
       return { statusCode: 200, headers: corsHeaders, body: JSON.stringify(checkout) };
-    }
-
-    const keys = getApiKeys();
-    if (!keys.length) {
-      return {
-        statusCode: 200,
-        headers: corsHeaders,
-        body: JSON.stringify({ reply: "GROQ_API_KEY is missing in Netlify Environment Variables." })
-      };
     }
 
     const messages = bodyData.messages || new Array();
@@ -297,6 +320,7 @@ export async function handler(event) {
       );
     }
 
+    const keys = getApiKeys();
     const host = "api." + "groq.com";
     let lastError = "";
 
@@ -306,37 +330,18 @@ export async function handler(event) {
         "Content-Type": "application/json"
       };
 
-      let allIds = new Array();
-      try {
-        allIds = await getActiveGroqModels(host, headers);
-      } catch (e) {
-        lastError = e.message;
-        continue;
-      }
-
+      const allIds = await getActiveGroqModels(host, headers);
       const fastPool = allIds.filter(function (id) { return /llama-3\.1-8b-instant/i.test(id); });
       const flagshipPool = allIds.filter(function (id) { return /llama-3\.3-70b|llama-4/i.test(id) && !/guard/i.test(id); });
       const backupPool = allIds.filter(function (id) { return !/whisper|guard|tts|embed|vision|orpheus|safeguard|allam/i.test(id); });
 
       const models = imageBase64
         ? allIds.filter(function (id) { return /llama-4|vision/i.test(id) && !/guard/i.test(id); }).slice(0, 3)
-        : Array.from(new Set(isPremier ? flagshipPool.concat(fastPool, backupPool) : fastPool.concat(flagshipPool, backupPool))).slice(0, 5);
+        : Array.from(new Set(isPremier ? flagshipPool.concat(fastPool, backupPool) : fastPool.concat(flagshipPool, backupPool))).slice(0, 4);
 
       for (const model of models) {
-        let response = await fetchFast("https://" + host + "/openai/v1/chat/completions", {
-          method: "POST",
-          headers: headers,
-          body: JSON.stringify({
-            model: model,
-            messages: formattedMessages,
-            temperature: 0.65,
-            max_tokens: 950
-          })
-        }, 6500);
-
-        if (response.status === 429) {
-          await sleep(1200);
-          response = await fetchFast("https://" + host + "/openai/v1/chat/completions", {
+        try {
+          const response = await fetchFast("https://" + host + "/openai/v1/chat/completions", {
             method: "POST",
             headers: headers,
             body: JSON.stringify({
@@ -345,36 +350,49 @@ export async function handler(event) {
               temperature: 0.65,
               max_tokens: 950
             })
-          }, 6500);
-        }
+          }, 5500);
 
-        const data = await response.json();
-        if (response.ok) {
-          const firstChoice = data.choices && data.choices.at(0);
-          const reply = ((firstChoice && firstChoice.message && firstChoice.message.content) || "").trim();
-          if (!reply) continue;
-          if (cacheKey && reply.length < 3000) {
-            if (responseCache.size >= MAX_CACHE_ITEMS) {
-              const firstKey = responseCache.keys().next().value;
-              responseCache.delete(firstKey);
+          const data = await response.json();
+          if (response.ok) {
+            const firstChoice = data.choices && data.choices.at(0);
+            const reply = ((firstChoice && firstChoice.message && firstChoice.message.content) || "").trim();
+            if (!reply) continue;
+            if (cacheKey && reply.length < 3000) {
+              if (responseCache.size >= MAX_CACHE_ITEMS) {
+                const firstKey = responseCache.keys().next().value;
+                responseCache.delete(firstKey);
+              }
+              responseCache.set(cacheKey, reply);
             }
-            responseCache.set(cacheKey, reply);
+            return {
+              statusCode: 200,
+              headers: corsHeaders,
+              body: JSON.stringify({ reply: reply })
+            };
           }
-          return {
-            statusCode: 200,
-            headers: corsHeaders,
-            body: JSON.stringify({ reply: reply })
-          };
-        }
 
-        lastError = (data.error && data.error.message) || ("HTTP " + response.status);
+          lastError = (data.error && data.error.message) || ("HTTP " + response.status);
+        } catch (err) {
+          lastError = err.message || "Groq timeout";
+        }
+      }
+    }
+
+    if (!imageBase64) {
+      const cfReply = await askCloudflareFallback(formattedMessages);
+      if (cfReply) {
+        return {
+          statusCode: 200,
+          headers: corsHeaders,
+          body: JSON.stringify({ reply: cfReply })
+        };
       }
     }
 
     return {
       statusCode: 200,
       headers: corsHeaders,
-      body: JSON.stringify({ reply: "API Notice: " + (lastError || "All models busy, please try again.") })
+      body: JSON.stringify({ reply: "API Notice: " + (lastError || "Check GROQ_API_KEY in Netlify Environment Variables.") })
     };
   } catch (error) {
     return {
