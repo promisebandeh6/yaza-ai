@@ -1,3 +1,498 @@
+(function startYazaApp() {
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.getRegistrations().then(function (regs) {
+      regs.forEach(function (r) { r.unregister(); });
+    }).catch(function () {});
+  }
+
+  const FIREBASE_API_KEY = "AIzaSyDPxHbo3jobqQUF4mSJNkTqpRVFTK8Tu6U";
+  const PROJECT_ID = "yaza-ai-d5ed4";
+  const idHost = "identitytoolkit." + "googleapis.com";
+  const tokenHost = "securetoken." + "googleapis.com";
+  const fsHost = "firestore." + "googleapis.com";
+  const FENCE = String.fromCharCode(96, 96, 96);
+  const TICK = String.fromCharCode(96);
+
+  const UNLIMITED_EMAILS = new Set([
+    "promisebandeh217@gmail.com",
+    "promisebandeh6@gmail.com"
+  ]);
+  const USER_REQUEST_LIMIT = 50;
+
+  let currentUser = JSON.parse(localStorage.getItem("yaza_fb_user") || "null");
+  let userMemoryNotes = localStorage.getItem("yaza_user_memory") || "";
+  let userPlan = localStorage.getItem("yaza_user_plan") || "Free";
+  let feedbackMap = JSON.parse(localStorage.getItem("yaza_feedback_map") || "{}");
+  let isSignUpMode = false;
+
+  const authScreen = document.getElementById("authScreen");
+  const googleLoginBtn = document.getElementById("googleLoginBtn");
+  const emailAuthForm = document.getElementById("emailAuthForm");
+  const authEmail = document.getElementById("authEmail");
+  const authPass = document.getElementById("authPass");
+  const emailSubmitBtn = document.getElementById("emailSubmitBtn");
+  const toggleAuthMode = document.getElementById("toggleAuthMode");
+  const authError = document.getElementById("authError");
+  const userLabel = document.getElementById("userLabel");
+  const logoutBtn = document.getElementById("logoutBtn");
+  const currentPlanBadge = document.getElementById("currentPlanBadge");
+
+  const sidebar = document.getElementById("sidebar");
+  const sidebarBackdrop = document.getElementById("sidebarBackdrop");
+  const closeSidebarBtn = document.getElementById("closeSidebarBtn");
+  const menuToggle = document.getElementById("menuToggle");
+  const newChatBtn = document.getElementById("newChatBtn");
+  const historyList = document.getElementById("historyList");
+  const chatMenu = document.getElementById("chatMenu");
+  const menuRenameBtn = document.getElementById("menuRenameBtn");
+  const menuDeleteBtn = document.getElementById("menuDeleteBtn");
+
+  const openMemoryBtn = document.getElementById("openMemoryBtn");
+  const memModal = document.getElementById("memModal");
+  const memNotesInput = document.getElementById("memNotesInput");
+  const saveMemBtn = document.getElementById("saveMemBtn");
+  const closeMemBtn = document.getElementById("closeMemBtn");
+
+  const openUpgradeBtn = document.getElementById("openUpgradeBtn");
+  const payModal = document.getElementById("payModal");
+  const closePayBtn = document.getElementById("closePayBtn");
+  const billMonthlyBtn = document.getElementById("billMonthlyBtn");
+  const billYearlyBtn = document.getElementById("billYearlyBtn");
+  const proPrice = document.getElementById("proPrice");
+  const premierPrice = document.getElementById("premierPrice");
+  const selectProBtn = document.getElementById("selectProBtn");
+  const selectPremierBtn = document.getElementById("selectPremierBtn");
+  const checkoutSection = document.getElementById("checkoutSection");
+  const selectedPlanSummary = document.getElementById("selectedPlanSummary");
+  const stripePayBtn = document.getElementById("stripePayBtn");
+  const localPayToggleBtn = document.getElementById("localPayToggleBtn");
+  const localPayBox = document.getElementById("localPayBox");
+  const confirmLocalPayBtn = document.getElementById("confirmLocalPayBtn");
+  const payStatusMsg = document.getElementById("payStatusMsg");
+
+  const chatBox = document.getElementById("chatBox");
+  const chatForm = document.getElementById("chatForm");
+  const userInput = document.getElementById("userInput");
+  const sendBtn = document.getElementById("sendBtn");
+  const attachBtn = document.getElementById("attachBtn");
+  const fileInput = document.getElementById("fileInput");
+  const fileBadge = document.getElementById("fileBadge");
+  const camBtn = document.getElementById("camBtn");
+  const camInput = document.getElementById("camInput");
+  const camModal = document.getElementById("camModal");
+  const camVideo = document.getElementById("camVideo");
+  const flipCamBtn = document.getElementById("flipCamBtn");
+  const snapBtn = document.getElementById("snapBtn");
+  const recVidBtn = document.getElementById("recVidBtn");
+  const closeCamBtn = document.getElementById("closeCamBtn");
+  const micBtn = document.getElementById("micBtn");
+  const previewPane = document.getElementById("previewPane");
+  const previewFrame = document.getElementById("previewFrame");
+  const consoleOut = document.getElementById("consoleOut");
+  const previewTitle = document.getElementById("previewTitle");
+  const closePreviewBtn = document.getElementById("closePreviewBtn");
+
+  let sessions = JSON.parse(localStorage.getItem("yaza_sessions") || "[]");
+  let currentId = null;
+  let menuTargetId = null;
+  let attachedFile = null;
+  let attachedImageBase64 = null;
+  let attachedVideoUrl = null;
+  let camStream = null;
+  let camFacingMode = "user";
+  let mediaRecorder = null;
+  let recordedChunks = [];
+  let lastSessionImageBase64 = null;
+  let lastSessionVideoUrl = null;
+  let pendingMediaType = null;
+  let billingCycle = "monthly";
+  let selectedPlan = "Pro";
+
+  function getEffectiveTier() {
+    const email = (currentUser && currentUser.email || "").toLowerCase().trim();
+    if (UNLIMITED_EMAILS.has(email)) return "Premier";
+    return userPlan || "Free";
+  }
+
+  function isUnlimitedUser() {
+    const email = (currentUser && currentUser.email || "").toLowerCase().trim();
+    if (UNLIMITED_EMAILS.has(email)) return true;
+    return /^Pro|^Premier/i.test(userPlan);
+  }
+
+  function getUserUsageKey() {
+    const email = (currentUser && currentUser.email || "guest").toLowerCase().trim();
+    return "yaza_req_count_" + email;
+  }
+
+  function getUsedCount() {
+    return Number(localStorage.getItem(getUserUsageKey()) || "0");
+  }
+
+  function incrementUsedCount() {
+    const next = getUsedCount() + 1;
+    localStorage.setItem(getUserUsageKey(), String(next));
+    updatePlanBadge();
+    return next;
+  }
+
+  function updatePlanBadge() {
+    if (!currentPlanBadge) return;
+    const email = (currentUser && currentUser.email || "").toLowerCase().trim();
+    if (UNLIMITED_EMAILS.has(email)) {
+      currentPlanBadge.style.display = "none";
+      return;
+    }
+    if (/^Pro|^Premier/i.test(userPlan)) {
+      currentPlanBadge.style.display = "inline-block";
+      currentPlanBadge.textContent = "⚡ Yaza " + userPlan;
+      return;
+    }
+    currentPlanBadge.style.display = "none";
+  }
+
+  async function getValidIdToken(forceRefresh) {
+    if (!currentUser) return "";
+    const now = Date.now();
+    const isExpired = !currentUser.tokenExpiresAt || now >= (currentUser.tokenExpiresAt - 120000);
+    if ((forceRefresh || isExpired) && currentUser.refreshToken) {
+      try {
+        const r = await fetch("https://" + tokenHost + "/v1/token?key=" + FIREBASE_API_KEY, {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: "grant_type=refresh_token&refresh_token=" + encodeURIComponent(currentUser.refreshToken)
+        });
+        if (r.ok) {
+          const d = await r.json();
+          if (d.id_token) {
+            currentUser.idToken = d.id_token;
+            currentUser.refreshToken = d.refresh_token || currentUser.refreshToken;
+            currentUser.tokenExpiresAt = Date.now() + (Number(d.expires_in || 3600) * 1000);
+            localStorage.setItem("yaza_fb_user", JSON.stringify(currentUser));
+            return currentUser.idToken;
+          }
+        }
+      } catch (e) {}
+    }
+    return currentUser.idToken || "";
+  }
+
+  async function loadCloudData(user) {
+    if (!user || !user.idToken) return;
+    try {
+      const token = await getValidIdToken();
+      const tierRes = await fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + user.uid + "/profile/tier", {
+        headers: { "Authorization": "Bearer " + token }
+      });
+      if (tierRes.ok) {
+        const tierDoc = await tierRes.json();
+        const cloudPlan = tierDoc.fields && tierDoc.fields.plan && tierDoc.fields.plan.stringValue;
+        if (cloudPlan) {
+          userPlan = cloudPlan;
+          localStorage.setItem("yaza_user_plan", userPlan);
+          updatePlanBadge();
+        }
+      }
+
+      const res = await fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + user.uid + "/chats", {
+        headers: { "Authorization": "Bearer " + token }
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (data.documents && data.documents.length) {
+        const cloudSessions = data.documents.map(function (doc) {
+          try { return JSON.parse(doc.fields?.json?.stringValue || "null"); } catch (e) { return null; }
+        }).filter(Boolean).sort(function (a, b) { return Number(b.id) - Number(a.id); });
+        if (cloudSessions.length) {
+          sessions = cloudSessions;
+          currentId = sessions.at(0).id;
+          localStorage.setItem("yaza_sessions", JSON.stringify(sessions));
+          renderSidebar();
+          renderChat();
+        }
+      }
+    } catch (e) {}
+  }
+
+  function applyAuthUser(user) {
+    currentUser = user;
+    if (!user) {
+      localStorage.removeItem("yaza_fb_user");
+      authScreen.style.display = "flex";
+      return;
+    }
+    if (!user.tokenExpiresAt) {
+      user.tokenExpiresAt = Date.now() + 3300000;
+    }
+    localStorage.setItem("yaza_fb_user", JSON.stringify(user));
+    authScreen.style.display = "none";
+    authError.textContent = "";
+    userLabel.textContent = user.email || "Signed in";
+    updatePlanBadge();
+    loadCloudData(user);
+  }
+
+  applyAuthUser(currentUser);
+  toggleAuthMode.onclick = function () {
+    isSignUpMode = !isSignUpMode;
+    emailSubmitBtn.textContent = isSignUpMode ? "Create Account" : "Sign In";
+    toggleAuthMode.innerHTML = isSignUpMode ? "Already have an account? <span>Sign in</span>" : "Don't have an account? <span>Create one</span>";
+    authError.textContent = "";
+  };
+
+  googleLoginBtn.onclick = function () {
+    authError.textContent = "Use Email & Password below to sign in or create an account instantly.";
+  };
+
+  emailAuthForm.onsubmit = async function (e) {
+    e.preventDefault();
+    authError.textContent = "Connecting...";
+    emailSubmitBtn.disabled = true;
+    const email = authEmail.value.trim();
+    const password = authPass.value;
+    const endpoint = isSignUpMode ? "accounts:signUp" : "accounts:signInWithPassword";
+    try {
+      let res = await fetch("https://" + idHost + "/v1/" + endpoint + "?key=" + FIREBASE_API_KEY, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: email, password: password, returnSecureToken: true })
+      });
+      let data = await res.json();
+      if (!res.ok && !isSignUpMode && data.error?.message === "INVALID_LOGIN_CREDENTIALS") {
+        res = await fetch("https://" + idHost + "/v1/accounts:signUp?key=" + FIREBASE_API_KEY, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: email, password: password, returnSecureToken: true })
+        });
+        data = await res.json();
+      }
+      if (!res.ok) {
+        const msg = data.error?.message || "Authentication failed";
+        throw new Error(msg === "EMAIL_EXISTS" ? "Wrong password for this existing email." : msg);
+      }
+      applyAuthUser({
+        uid: data.localId,
+        email: data.email,
+        idToken: data.idToken,
+        refreshToken: data.refreshToken,
+        tokenExpiresAt: Date.now() + (Number(data.expiresIn || 3600) * 1000)
+      });
+    } catch (err) {
+      authError.textContent = err.message;
+    } finally {
+      emailSubmitBtn.disabled = false;
+    }
+  };
+
+  logoutBtn.onclick = function () { applyAuthUser(null); };
+
+  function setSidebarOpen(open) {
+    sidebar.classList.toggle("open", open);
+    sidebarBackdrop.classList.toggle("open", open);
+  }
+  menuToggle.onclick = function () { setSidebarOpen(!sidebar.classList.contains("open")); };
+  sidebarBackdrop.onclick = function () { setSidebarOpen(false); };
+  closeSidebarBtn.onclick = function () { setSidebarOpen(false); };
+  document.addEventListener("click", function (e) {
+    if (!chatMenu.contains(e.target) && !e.target.classList.contains("dots-btn")) chatMenu.classList.remove("open");
+  });
+
+  openMemoryBtn.onclick = function () {
+    setSidebarOpen(false);
+    memNotesInput.value = userMemoryNotes;
+    memModal.classList.add("open");
+  };
+  closeMemBtn.onclick = function () { memModal.classList.remove("open"); };
+  saveMemBtn.onclick = function () {
+    userMemoryNotes = memNotesInput.value.trim();
+    localStorage.setItem("yaza_user_memory", userMemoryNotes);
+    memModal.classList.remove("open");
+  };
+
+  currentPlanBadge.onclick = function () { payModal.classList.add("open"); };
+  openUpgradeBtn.onclick = function () { setSidebarOpen(false); payModal.classList.add("open"); };
+  closePayBtn.onclick = function () { payModal.classList.remove("open"); };
+
+  billMonthlyBtn.onclick = function () {
+    billingCycle = "monthly";
+    billMonthlyBtn.classList.add("active");
+    billYearlyBtn.classList.remove("active");
+    proPrice.innerHTML = "MWK 7,000 <span>/ mo ($4)</span>";
+    premierPrice.innerHTML = "MWK 15,000 <span>/ mo ($9)</span>";
+    selectedPlanSummary.textContent = "Selected: Yaza " + selectedPlan + " (Monthly)";
+  };
+
+  billYearlyBtn.onclick = function () {
+    billingCycle = "yearly";
+    billYearlyBtn.classList.add("active");
+    billMonthlyBtn.classList.remove("active");
+    proPrice.innerHTML = "MWK 70,000 <span>/ yr ($40)</span>";
+    premierPrice.innerHTML = "MWK 150,000 <span>/ yr ($90)</span>";
+    selectedPlanSummary.textContent = "Selected: Yaza " + selectedPlan + " (Yearly)";
+  };
+
+  selectProBtn.onclick = function () {
+    selectedPlan = "Pro";
+    checkoutSection.style.display = "flex";
+    selectedPlanSummary.textContent = "Selected: Yaza Pro (" + (billingCycle === "monthly" ? "Monthly" : "Yearly") + ")";
+  };
+
+  selectPremierBtn.onclick = function () {
+    selectedPlan = "Premier";
+    checkoutSection.style.display = "flex";
+    selectedPlanSummary.textContent = "Selected: Yaza Premier (" + (billingCycle === "monthly" ? "Monthly" : "Yearly") + ")";
+  };
+
+  localPayToggleBtn.onclick = function () {
+    localPayBox.classList.toggle("open");
+  };
+
+  stripePayBtn.onclick = async function () {
+    payStatusMsg.textContent = "Connecting to Stripe checkout...";
+    try {
+      const token = await getValidIdToken();
+      const res = await fetch("/.netlify/functions/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+        body: JSON.stringify({ action: "create_checkout", plan: selectedPlan, cycle: billingCycle, email: currentUser ? currentUser.email : "" })
+      });
+      const data = await res.json();
+      if (data.checkoutUrl) {
+        window.open(data.checkoutUrl, "_blank");
+      } else {
+        payStatusMsg.textContent = data.message || "Stripe coming soon. Use Local Mobile Money (Airtel / Mpamba) below.";
+      }
+    } catch (e) {
+      payStatusMsg.textContent = "Stripe unavailable right now. Use Local Mobile Money (Airtel / Mpamba) below.";
+    }
+  };
+
+  confirmLocalPayBtn.onclick = async function () {
+    const ref = document.getElementById("localTxRef").value.trim();
+    const provider = document.getElementById("localProvider").value;
+    if (ref.length < 4) {
+      payStatusMsg.textContent = "Please enter a valid Transaction ID.";
+      return;
+    }
+    if (!currentUser) return;
+    confirmLocalPayBtn.disabled = true;
+    payStatusMsg.textContent = "Submitting payment for verification...";
+    try {
+      const token = await getValidIdToken();
+      const payId = "pay_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
+      const res = await fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/pending_payments/" + payId, {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + token
+        },
+        body: JSON.stringify({
+          fields: {
+            uid: { stringValue: currentUser.uid },
+            email: { stringValue: currentUser.email || "" },
+            plan: { stringValue: selectedPlan },
+            cycle: { stringValue: billingCycle },
+            provider: { stringValue: provider },
+            txRef: { stringValue: ref },
+            status: { stringValue: "pending" },
+            createdAt: { stringValue: new Date().toISOString() }
+          }
+        })
+      });
+      if (!res.ok) throw new Error("Could not submit payment right now.");
+      document.getElementById("localTxRef").value = "";
+      payModal.classList.remove("open");
+      appendBubble("⏳ **Payment Submitted for Verification!**\n- **Plan:** Yaza " + selectedPlan + " (" + billingCycle + ")\n- **Method:** " + provider + "\n- **Transaction ID:** " + TICK + ref + TICK + "\n\nOnce confirmed, your **Yaza " + selectedPlan + "** access activates automatically!", "ai");
+    } catch (err) {
+      payStatusMsg.textContent = err.message;
+    } finally {
+      confirmLocalPayBtn.disabled = false;
+    }
+  };
+
+  menuRenameBtn.onclick = function () {
+    chatMenu.classList.remove("open");
+    const t = sessions.find(function (s) { return s.id === menuTargetId; });
+    if (!t) return;
+    const n = prompt("Rename chat:", t.title);
+    if (n && n.trim()) { t.title = n.trim(); saveSessions(); }
+  };
+
+  menuDeleteBtn.onclick = function () {
+    chatMenu.classList.remove("open");
+    const deletedId = menuTargetId;
+    sessions = sessions.filter(function (s) { return s.id !== deletedId; });
+    if (currentUser && deletedId && currentUser.idToken) {
+      fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + currentUser.uid + "/chats/" + deletedId, {
+        method: "DELETE",
+        headers: { "Authorization": "Bearer " + currentUser.idToken }
+      }).catch(function () {});
+    }
+    if (!sessions.length) createSession();
+    else if (currentId === deletedId) currentId = sessions.at(0).id;
+    saveSessions();
+    renderChat();
+  };
+
+  function scrollChatToBottom() {
+    requestAnimationFrame(function () {
+      chatBox.scrollTop = chatBox.scrollHeight;
+    });
+  }
+
+  function saveSessions() {
+    try { localStorage.setItem("yaza_sessions", JSON.stringify(sessions)); } catch (e) {}
+    if (currentUser && currentId && currentUser.idToken) {
+      const active = getCurrentSession();
+      if (active) {
+        fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + currentUser.uid + "/chats/" + active.id, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json", "Authorization": "Bearer " + currentUser.idToken },
+          body: JSON.stringify({ fields: { json: { stringValue: JSON.stringify(active) }, updatedAt: { integerValue: String(Date.now()) } } })
+        }).catch(function () {});
+      }
+    }
+    renderSidebar();
+  }
+
+  function createSession() {
+    const id = Date.now().toString();
+    sessions.unshift({ id: id, title: "New Chat", messages: new Array(), docContext: null });
+    currentId = id;
+    pendingMediaType = null;
+    setSidebarOpen(false);
+    saveSessions();
+    renderChat();
+  }
+
+  function getCurrentSession() {
+    return sessions.find(function (s) { return s.id === currentId; });
+  }
+
+  function renderSidebar() {
+    historyList.innerHTML = "";
+    sessions.forEach(function (s) {
+      const item = document.createElement("div");
+      item.className = "history-item" + (s.id === currentId ? " active" : "");
+      const sp = document.createElement("span");
+      sp.textContent = s.title;
+      item.appendChild(sp);
+      const d = document.createElement("button");
+      d.className = "dots-btn";
+      d.textContent = "⋮";
+      d.onclick = function (e) {
+        e.stopPropagation();
+        menuTargetId = s.id;
+        const r = d.getBoundingClientRect();
+        chatMenu.style.top = (r.bottom + 4) + "px";
+        chatMenu.style.left = Math.min(r.left, window.innerWidth - 140) + "px";
+        chatMenu.classList.add("open");
+      };
+      item.appendChild(d);
+      item.onclick = function () { currentId = s.id; pendingMediaType = null; setSidebarOpen(false); renderSidebar(); renderChat(); };
+      historyList.appendChild(item);
+    });
+  }
   async function saveFeedbackToFirestore(messageText, rating) {
     try {
       if (!currentUser || !currentUser.idToken) return;
@@ -285,7 +780,7 @@
     if (!s || !s.messages.length) {
       const hero = document.createElement("div");
       hero.className = "welcome-hero";
-      hero.innerHTML = "<h1>Welcome to Yaza AI</h1><p>Ask anything, generate & edit AI pictures, record & enhance videos, analyze documents, or chat in English, Chichewa, Chitumbuka, and Chiyao.</p>";
+      hero.innerHTML = "<h1>Welcome to Yaza AI</h1><p>Ask anything, generate real A4 PDF & Word documents, create & edit AI pictures and videos, or chat in English, Chichewa, Chitumbuka, and Chiyao.</p>";
       chatBox.appendChild(hero);
       return;
     }
@@ -664,6 +1159,135 @@
     });
   }
 
+  function detectDocumentIntent(text) {
+    const clean = text.trim();
+    const lower = clean.toLowerCase();
+    const wantsDoc = /\b(pdf|document|doc|docx|word\s+file|a4\s+page|question\s+paper|exam\s+paper|assignment|handout|study\s+notes)\b/i.test(lower);
+    const wantsCreate = /\b(send|generate|create|make|write|prepare|draft|give|design|export|download|want|need)\b/i.test(lower);
+    if (!wantsDoc || !wantsCreate) return null;
+
+    const isWord = /\b(docx|word\s+file|word\s+document)\b/i.test(lower);
+    const wantsMustLogo = /\b(must|malawi\s+university\s+of\s+science)\b/i.test(lower);
+    return {
+      format: isWord ? "docx" : "pdf",
+      wantsMustLogo: wantsMustLogo,
+      rawRequest: clean
+    };
+  }
+
+  function loadLogoDataUrl(customImgBase64) {
+    return new Promise(function (resolve) {
+      if (customImgBase64) { resolve(customImgBase64); return; }
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = function () {
+        const c = document.createElement("canvas");
+        c.width = img.width || 128;
+        c.height = img.height || 128;
+        c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+        resolve(c.toDataURL("image/png"));
+      };
+      img.onerror = function () { resolve(null); };
+      img.src = "Yaza-logo.png";
+    });
+  }
+
+  async function buildRealDownloadableDocument(title, bodyMarkdown, format, logoDataUrl, isMustPaper) {
+    const cleanLines = String(bodyMarkdown || "")
+      .replace(new RegExp(FENCE + "[\\s\\S]*?" + FENCE, "g"), "")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/\*([^*]+)\*/g, "$1")
+      .replace(/^#{1,4}\s+/gm, "")
+      .split("\n");
+
+    if (format === "docx" || !window.jspdf) {
+      const htmlDoc = "<html><head><meta charset='utf-8'><title>" + title + "</title></head>" +
+        "<body style='font-family:Calibri,Arial,sans-serif;line-height:1.6;padding:40px;'>" +
+        (logoDataUrl ? "<div style='text-align:center;margin-bottom:12px;'><img src='" + logoDataUrl + "' width='72' height='72'/></div>" : "") +
+        (isMustPaper ? "<h2 style='text-align:center;margin:0;'>MALAWI UNIVERSITY OF SCIENCE AND TECHNOLOGY (MUST)</h2><hr/>" : "") +
+        "<h1>" + title + "</h1>" +
+        cleanLines.map(function (l) { return l.trim() ? "<p>" + l.replace(/</g, "&lt;") + "</p>" : "<br/>"; }).join("") +
+        "</body></html>";
+      const blob = new Blob([htmlDoc], { type: "application/msword" });
+      return {
+        url: URL.createObjectURL(blob),
+        filename: title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40) + ".doc"
+      };
+    }
+
+    const jsPDF = window.jspdf.jsPDF;
+    const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const margin = 18;
+    const usableWidth = pageWidth - margin * 2;
+    let y = 16;
+
+    if (logoDataUrl) {
+      try {
+        doc.addImage(logoDataUrl, "PNG", (pageWidth - 20) / 2, y, 20, 20);
+        y += 24;
+      } catch (e) {}
+    }
+
+    if (isMustPaper) {
+      doc.setFont("helvetica", "bold");
+      doc.setFontSize(13);
+      doc.text("MALAWI UNIVERSITY OF SCIENCE AND TECHNOLOGY (MUST)", pageWidth / 2, y, { align: "center" });
+      y += 6;
+      doc.setFontSize(10);
+      doc.setFont("helvetica", "normal");
+      doc.text("Bingu School of Culture and Heritage / Academy of Medical & Management Sciences", pageWidth / 2, y, { align: "center" });
+      y += 5;
+      doc.setLineWidth(0.5);
+      doc.line(margin, y, pageWidth - margin, y);
+      y += 8;
+    }
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(14);
+    const titleLines = doc.splitTextToSize(title.toUpperCase(), usableWidth);
+    doc.text(titleLines, pageWidth / 2, y, { align: "center" });
+    y += titleLines.length * 7 + 4;
+
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(11);
+
+    for (let i = 0; i < cleanLines.length; i++) {
+      const rawLine = cleanLines[i].trim();
+      if (!rawLine) {
+        y += 4;
+        if (y > pageHeight - 18) { doc.addPage(); y = 18; }
+        continue;
+      }
+      const isSectionHeader = /^(SECTION\s+[A-Z]|QUESTION\s+\d+|PART\s+[A-Z0-9]+|REFERENCES|RECOMMENDED\s+AUTHORS|INTRODUCTION|CONCLUSION|INSTRUCTIONS)/i.test(rawLine);
+      doc.setFont("helvetica", isSectionHeader ? "bold" : "normal");
+      const wrapped = doc.splitTextToSize(rawLine, usableWidth);
+      for (let j = 0; j < wrapped.length; j++) {
+        if (y > pageHeight - 18) {
+          doc.addPage();
+          y = 18;
+        }
+        doc.text(wrapped[j], margin, y);
+        y += 6;
+      }
+    }
+
+    const totalPages = doc.internal.getNumberOfPages();
+    for (let p = 1; p <= totalPages; p++) {
+      doc.setPage(p);
+      doc.setFont("helvetica", "italic");
+      doc.setFontSize(9);
+      doc.text("Generated by Yaza AI (4.00 GPA Standard)  |  Page " + p + " of " + totalPages, pageWidth / 2, pageHeight - 10, { align: "center" });
+    }
+
+    const pdfBlob = doc.output("blob");
+    return {
+      url: URL.createObjectURL(pdfBlob),
+      filename: title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40) + ".pdf"
+    };
+  }
+
   function parseMediaIntent(text) {
     const clean = text.trim();
     const lower = clean.toLowerCase();
@@ -816,6 +1440,76 @@
         }
       } catch (err) {
         loading.bubble.textContent = "Image edit error: " + err.message;
+      } finally {
+        sendBtn.disabled = false;
+        userInput.focus();
+      }
+      return;
+    }
+
+    const docIntent = (!attachedFile && !attachedVideoUrl) ? detectDocumentIntent(text) : null;
+    if (docIntent) {
+      if (!isUnlimitedUser()) incrementUsedCount();
+      const customLogo = attachedImageBase64;
+      attachedImageBase64 = null;
+      fileBadge.style.display = "none";
+      fileInput.value = "";
+      appendBubble(text, "user", true, customLogo);
+      s.messages.push({ role: "user", content: text });
+      saveSessions();
+      userInput.value = "";
+      sendBtn.disabled = true;
+
+      const loading = appendBubble("📄 Drafting 4.00-GPA academic document & compiling A4 " + docIntent.format.toUpperCase() + "...", "ai");
+      try {
+        const token = await getValidIdToken();
+        const docPrompt = [
+          "Write a comprehensive, cleanly structured, publication-ready academic document for this request: \"" + docIntent.rawRequest + "\".",
+          "Rules:",
+          "- Do NOT include conversational intro or outro text (no 'Here is your PDF'). Start directly with the document title.",
+          "- If it is an exam or question paper, include official university exam instructions, time allowed, total marks, and clear Sections (Section A, Section B, Section C) with mark allocations.",
+          "- If it is a study guide or topic explanation (such as Accounting Cycle, Business Management, Entrepreneurship, or Marketing), explain every step thoroughly with examples and include a 'Recommended Authors & Textbooks' section citing real authoritative scholars.",
+          "- Use plain clean headings and numbered/bulleted lists (no raw HTML or base64)."
+        ].join("\n");
+
+        const res = await fetch("/.netlify/functions/chat", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + token
+          },
+          body: JSON.stringify({
+            messages: [{ role: "user", content: docPrompt }],
+            userMemory: userMemoryNotes || "",
+            userTier: getEffectiveTier()
+          })
+        });
+
+        const data = await res.json();
+        const docContent = (data.reply || "Blank A4 Document").trim();
+        const firstLineTitle = docContent.split("\n").find(function (l) { return l.trim().length > 2; }) || "Yaza_AI_Document";
+        const cleanTitle = firstLineTitle.replace(/^[#*\s]+|[*]+$/g, "").slice(0, 75);
+        const logoUrl = await loadLogoDataUrl(customLogo);
+        const builtDoc = await buildRealDownloadableDocument(cleanTitle, docContent, docIntent.format, logoUrl, docIntent.wantsMustLogo);
+
+        loading.row.remove();
+        const row = document.createElement("div");
+        row.className = "msg-row ai";
+        const b = document.createElement("div");
+        b.className = "msg";
+        b.innerHTML = "<strong>📄 " + cleanTitle.replace(/</g, "&lt;") + "</strong>" +
+          "<p style='margin-top:6px;color:#cbd5e1;'>Your formatted A4 " + docIntent.format.toUpperCase() + " document is ready with academic citations" + (docIntent.wantsMustLogo ? " and official MUST header/logo placement." : ".") + "</p>" +
+          "<a href='" + builtDoc.url + "' download='" + builtDoc.filename + "' class='img-dl-btn'>⬇ Download " + builtDoc.filename + "</a>";
+        row.appendChild(b);
+        const newIdx = s.messages.length;
+        row.appendChild(createMetaFeedbackBar(s.id + "_" + newIdx, cleanTitle + "\n\n" + docContent));
+        chatBox.appendChild(row);
+        scrollChatToBottom();
+
+        s.messages.push({ role: "assistant", content: "Generated Document: **" + cleanTitle + "** (" + builtDoc.filename + ")" });
+        saveSessions();
+      } catch (err) {
+        loading.bubble.textContent = "Document generation error: " + err.message;
       } finally {
         sendBtn.disabled = false;
         userInput.focus();
