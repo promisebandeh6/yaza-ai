@@ -80,12 +80,71 @@ async function extractWebpageText(targetUrl, maxChars) {
 }
 
 async function searchLiveWeb(query) {
+  const tavilyKey = process.env.TAVILY_API_KEY || "";
+  const braveKey = process.env.BRAVE_SEARCH_API_KEY || "";
+
+  // 1. Primary Dedicated AI Search: Tavily API (if TAVILY_API_KEY is set in Netlify)
+  if (tavilyKey) {
+    try {
+      const tHost = "api.tavily." + "com";
+      const tRes = await fetchWithTimeout("https://" + tHost + "/search", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_key: tavilyKey,
+          query: query,
+          search_depth: "basic",
+          include_answer: true,
+          max_results: 4
+        })
+      }, 3200);
+      if (tRes.ok) {
+        const tData = await tRes.json();
+        const out = [];
+        if (tData.answer) {
+          out.push({ title: "Verified Live Answer", snippet: String(tData.answer).trim(), url: "" });
+        }
+        (tData.results || []).forEach(function (r) {
+          if (r.content) {
+            out.push({ title: r.title || query, snippet: String(r.content).trim(), url: r.url || "" });
+          }
+        });
+        if (out.length) return out.slice(0, 5);
+      }
+    } catch (e) {}
+  }
+
+  // 2. Secondary Dedicated Search: Brave Search API (if BRAVE_SEARCH_API_KEY is set in Netlify)
+  if (braveKey) {
+    try {
+      const bHost = "api.search.brave." + "com";
+      const bRes = await fetchWithTimeout("https://" + bHost + "/res/v1/web/search?q=" + encodeURIComponent(query) + "&count=4", {
+        headers: {
+          "Accept": "application/json",
+          "X-Subscription-Token": braveKey
+        }
+      }, 3000);
+      if (bRes.ok) {
+        const bData = await bRes.json();
+        const webResults = (bData.web && bData.web.results) || [];
+        const out = webResults.map(function (r) {
+          return {
+            title: r.title || query,
+            snippet: String(r.description || "").replace(/<[^>]+>/g, "").trim(),
+            url: r.url || ""
+          };
+        }).filter(function (r) { return r.snippet; });
+        if (out.length) return out.slice(0, 5);
+      }
+    } catch (e) {}
+  }
+
+  // 3. Built-In Zero-Key Fallback: DuckDuckGo Lite + Wikipedia + DuckDuckGo Instant Answer
   const ua = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
     "Accept-Language": "en-US,en;q=0.9"
   };
 
-  // 1. Live Web Search Snippets via DuckDuckGo Lite / HTML
   const ddgWebTask = (async function () {
     try {
       const liteHost = "lite.duckduckgo." + "com";
@@ -129,7 +188,6 @@ async function searchLiveWeb(query) {
     }
   })();
 
-  // 2. Wikipedia Live Knowledge Search
   const wikiTask = (async function () {
     try {
       const wikiHost = "en.wikipedia." + "org";
@@ -150,7 +208,6 @@ async function searchLiveWeb(query) {
     }
   })();
 
-  // 3. DuckDuckGo Instant Answer API
   const ddgApiTask = (async function () {
     try {
       const ddgHost = "api.duckduckgo." + "com";
@@ -189,9 +246,7 @@ async function searchLiveWeb(query) {
 function shouldTriggerLiveSearch(text) {
   const clean = text.trim();
   if (clean.length < 3) return false;
-  // Skip pure casual greetings
   if (/^(hi|hello|hey|muli bwanji|moni|yewo|thanks|thank you|ok|okay|zikomo)$/i.test(clean)) return false;
-  // Trigger live search for factual, current, social media, subscriber, numeric, news, or entity questions
   return /\b(how many|subscribers|followers|views|net worth|age|born|who|what|when|where|which|latest|news|today|now|current|currently|2024|2025|2026|price|cost|rate|exchange|score|match|president|minister|capital|population|youtube|tiktok|instagram|facebook|x|twitter|spotify|malawi|blantyre|lilongwe|must|stats|statistics|rank|top|best)\b/i.test(clean) || /\?$/.test(clean);
 }
 
@@ -242,7 +297,7 @@ async function createStripeCheckoutSession(plan, cycle, email, origin) {
     ? (isYearly ? 9000 : 900)
     : (isYearly ? 4000 : 400);
 
-  const safeOrigin = origin || "https://yaza-ai-ver1.netlify.app";
+  const safeOrigin = origin || "https://netlify.app";
   const params = new URLSearchParams();
   params.append("mode", "subscription");
   params.append("success_url", safeOrigin + "?plan=" + encodeURIComponent(isPremier ? "Premier" : "Pro"));
@@ -432,7 +487,6 @@ function buildPrioritizedModelList(allIds, isImageRequest, isPremier, hasWebData
   const generalPool = cleanIds.filter(function (id) { return !/qwen/i.test(id); });
   const qwenPool = cleanIds.filter(function (id) { return /qwen/i.test(id); });
 
-  // Use flagship 70B/Llama-4 reasoning first when Premier OR when synthesizing live web search data
   const ordered = (isPremier || hasWebData)
     ? flagshipPool.concat(instantPool, generalPool, qwenPool)
     : instantPool.concat(flagshipPool, generalPool, qwenPool);
@@ -536,7 +590,6 @@ export async function handler(event) {
     const lastMsgObj = messages.at(-1);
     const lastUserText = String((lastMsgObj && lastMsgObj.content) || "").trim();
 
-    // 1. Extract content from any URL provided by user
     const urlMatch = !imageBase64 ? lastUserText.match(/https?:\/\/[^\s)]+/i) : null;
     let urlPageContext = "";
     if (urlMatch) {
@@ -546,11 +599,9 @@ export async function handler(event) {
       }
     }
 
-    // 2. Live Web Browsing & Fact Retrieval
     const doWebSearch = !imageBase64 && !docContext && !urlPageContext && shouldTriggerLiveSearch(lastUserText);
     const webHits = doWebSearch ? await searchLiveWeb(lastUserText) : [];
 
-    // Also fetch text from top search result if query asks for exact live numbers/subscribers/stats
     let topResultPageText = "";
     if (webHits.length && webHits[0].url && /^https?:\/\//i.test(webHits[0].url) && /\b(subscribers|followers|views|net worth|price|score|stats|2026)\b/i.test(lastUserText)) {
       const fetchedTop = await extractWebpageText(webHits[0].url, 1500);
@@ -565,7 +616,6 @@ export async function handler(event) {
         }).join("\n") + topResultPageText
       : "";
 
-    // 3. Fast memory cache check for standalone text queries
     const cacheKey = (!imageBase64 && !docContext && !userMemory && !webHits.length && !urlPageContext && messages.length <= 2 && lastUserText)
       ? (userTier + "::" + lastUserText.toLowerCase())
       : null;
@@ -578,7 +628,6 @@ export async function handler(event) {
       };
     }
 
-    // 4. Assemble system prompt with 8 Standards of Critical Thinking + live web context
     const today = new Date().toLocaleDateString("en-US", {
       weekday: "long",
       year: "numeric",
@@ -616,7 +665,6 @@ export async function handler(event) {
         ]
       : [systemPrompt].concat(cleanHistory);
 
-    // 5. Execute Groq inference with flagship reasoning priority when web data is present
     const groqKeys = getGroqApiKeys();
     const groqHost = "api." + "groq.com";
     let lastError = "";
@@ -685,7 +733,6 @@ export async function handler(event) {
       }
     }
 
-    // 6. Automatic Cloudflare Workers AI Backup (Text & Vision)
     const cfFallback = await runCloudflareFallback(formattedMessages, imageBase64);
     if (cfFallback && cfFallback.reply) {
       return {
