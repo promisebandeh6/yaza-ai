@@ -253,19 +253,19 @@
         <div style="font-weight:700;font-size:0.88rem;" id="selectedPlanSummary">Selected: Yaza Pro (Monthly)</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <button type="button" class="send-btn" id="stripePayBtn" style="flex:1;">💳 Pay with Card (Stripe)</button>
-          <button type="button" class="action-btn" id="localPayToggleBtn" style="flex:1;padding:8px;font-weight:700;color:#fff;">🇲🇼 Local Mobile Money / Bank</button>
+          <button type="button" class="action-btn" id="localPayToggleBtn" style="flex:1;padding:8px;font-weight:700;color:#fff;">🇲🇼 Local Mobile Money (Airtel / Mpamba)</button>
         </div>
         <div class="local-box" id="localPayBox">
-          <div><strong>Malawi Local Payment Instructions:</strong></div>
-          <div>• <strong>Airtel Money / TNM Mpamba:</strong> Email <strong>promisebandeh217@gmail.com</strong> for the payment number, then paste your Transaction ID below.</div>
+          <div><strong>Malawi Mobile Money Payment Numbers:</strong></div>
+          <div>• <strong>Airtel Money:</strong> <span style="color:#c4b5fd;font-weight:700;">0992879788</span></div>
+          <div>• <strong>TNM Mpamba:</strong> <span style="color:#c4b5fd;font-weight:700;">0890803242</span></div>
+          <div style="font-size:0.78rem;color:#a1a1aa;">Send the plan amount to either number above, then enter your Transaction ID below for verification.</div>
           <select id="localProvider" class="auth-input" style="padding:7px 10px;font-size:0.85rem;">
-            <option value="Airtel Money">Airtel Money (MWK)</option>
-            <option value="TNM Mpamba">TNM Mpamba (MWK)</option>
-            <option value="National Bank of Malawi">National Bank of Malawi</option>
-            <option value="Standard Bank Malawi">Standard Bank Malawi</option>
+            <option value="Airtel Money (0992879788)">Airtel Money — 0992879788</option>
+            <option value="TNM Mpamba (0890803242)">TNM Mpamba — 0890803242</option>
           </select>
           <input type="text" id="localTxRef" class="auth-input" style="padding:7px 10px;font-size:0.85rem;" placeholder="Enter Transaction ID / Reference" />
-          <button type="button" class="send-btn" id="confirmLocalPayBtn">Activate Subscription</button>
+          <button type="button" class="send-btn" id="confirmLocalPayBtn">Submit Payment for Approval</button>
         </div>
         <div id="payStatusMsg" style="font-size:0.82rem;color:#c4b5fd;"></div>
       </div>
