@@ -81,6 +81,7 @@
   const camInput = document.getElementById("camInput");
   const camModal = document.getElementById("camModal");
   const camVideo = document.getElementById("camVideo");
+  const flipCamBtn = document.getElementById("flipCamBtn");
   const snapBtn = document.getElementById("snapBtn");
   const recVidBtn = document.getElementById("recVidBtn");
   const closeCamBtn = document.getElementById("closeCamBtn");
@@ -98,6 +99,7 @@
   let attachedImageBase64 = null;
   let attachedVideoUrl = null;
   let camStream = null;
+  let camFacingMode = "user";
   let mediaRecorder = null;
   let recordedChunks = [];
   let lastSessionImageBase64 = null;
@@ -491,7 +493,7 @@
   async function saveFeedbackToFirestore(messageText, rating) {
     try {
       if (!currentUser || !currentUser.idToken) return;
-      const token = await getValidIdToken();
+      const token = await getValidIdToken(true);
       const docId = "fb_" + Date.now() + "_" + Math.floor(Math.random() * 10000);
       await fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/feedback/" + docId, {
         method: "PATCH",
@@ -846,26 +848,47 @@
     camModal.classList.remove("open");
   }
 
+  async function startCameraWithFacing(mode) {
+    if (camStream) {
+      camStream.getTracks().forEach(function (tr) { tr.stop(); });
+      camStream = null;
+    }
+    try {
+      camStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: mode } },
+        audio: true
+      });
+    } catch (e) {
+      camStream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: mode } },
+        audio: false
+      });
+    }
+    camVideo.muted = true;
+    camVideo.style.transform = mode === "user" ? "scaleX(-1)" : "none";
+    camVideo.srcObject = camStream;
+    camModal.classList.add("open");
+  }
+
   camBtn.onclick = async function () {
     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
       try {
-        camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: true });
-        camVideo.muted = true;
-        camVideo.srcObject = camStream;
-        camModal.classList.add("open");
+        await startCameraWithFacing(camFacingMode);
         return;
-      } catch (e) {
-        try {
-          camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
-          camVideo.muted = true;
-          camVideo.srcObject = camStream;
-          camModal.classList.add("open");
-          return;
-        } catch (err) {}
-      }
+      } catch (e) {}
     }
     camInput.click();
   };
+
+  if (flipCamBtn) {
+    flipCamBtn.onclick = async function () {
+      if (mediaRecorder && mediaRecorder.state === "recording") return;
+      camFacingMode = camFacingMode === "user" ? "environment" : "user";
+      try {
+        await startCameraWithFacing(camFacingMode);
+      } catch (e) {}
+    };
+  }
 
   closeCamBtn.onclick = stopCameraStream;
 
@@ -873,12 +896,17 @@
     const c = document.createElement("canvas");
     c.width = Math.min(camVideo.videoWidth || 1024, 1024);
     c.height = Math.min(camVideo.videoHeight || 720, 1024);
-    c.getContext("2d").drawImage(camVideo, 0, 0, c.width, c.height);
+    const ctx = c.getContext("2d");
+    if (camFacingMode === "user") {
+      ctx.translate(c.width, 0);
+      ctx.scale(-1, 1);
+    }
+    ctx.drawImage(camVideo, 0, 0, c.width, c.height);
     stopCameraStream();
     attachedImageBase64 = c.toDataURL("image/jpeg", 0.85);
     attachedVideoUrl = null;
     fileBadge.style.display = "block";
-    fileBadge.textContent = "📷 Ready: Captured Photo";
+    fileBadge.textContent = "📷 Ready: " + (camFacingMode === "user" ? "Selfie Photo" : "Back Camera Photo");
   };
 
   if (recVidBtn) {
@@ -1220,7 +1248,7 @@
 
     const pending = appendBubble("Thinking...", "ai");
     try {
-      const idToken = await getValidIdToken();
+      let idToken = await getValidIdToken();
       const payload = JSON.stringify({
         messages: s.messages,
         imageBase64: imgSend,
@@ -1237,6 +1265,18 @@
         },
         body: payload
       });
+
+      if (res.status === 401) {
+        idToken = await getValidIdToken(true);
+        res = await fetch("/.netlify/functions/chat", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + idToken
+          },
+          body: payload
+        });
+      }
 
       if (res.status >= 500) {
         await new Promise(function (r) { setTimeout(r, 1200); });
