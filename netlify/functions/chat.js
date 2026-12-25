@@ -14,7 +14,7 @@ function getApiKeys() {
 
 async function fetchFast(url, options, ms) {
   const controller = new AbortController();
-  const timer = setTimeout(function () { controller.abort(); }, ms || 4500);
+  const timer = setTimeout(function () { controller.abort(); }, ms || 8500);
   try {
     return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
   } finally {
@@ -78,18 +78,69 @@ async function searchLiveWeb(query) {
   return results.slice(0, 3);
 }
 
-async function askCloudflareFallback(formattedMessages) {
+async function askCloudflareFallback(formattedMessages, imageBase64) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID || "";
   const apiToken = process.env.CLOUDFLARE_API_TOKEN || "";
   if (!accountId || !apiToken) return null;
+  const cfHost = "api.cloudflare." + "com";
+
   try {
+    if (imageBase64) {
+      const lastUser = formattedMessages.at(-1);
+      const promptText = Array.isArray(lastUser.content)
+        ? (lastUser.content.find(function (c) { return c.type === "text"; })?.text || "Describe what you see in this photo clearly.")
+        : "Describe what you see in this photo clearly.";
+
+      const vUrl1 = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/meta/llama-3.2-11b-vision-instruct";
+      const vRes1 = await fetchFast(vUrl1, {
+        method: "POST",
+        headers: {
+          "Authorization": "Bearer " + apiToken,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: promptText },
+                { type: "image_url", image_url: { url: imageBase64 } }
+              ]
+            }
+          ]
+        })
+      }, 8500);
+      if (vRes1.ok) {
+        const j1 = await vRes1.json();
+        const r1 = j1 && j1.result && (j1.result.response || j1.result.description);
+        if (r1) return String(r1).trim();
+      }
+
+      const b64Clean = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
+      const imgBytes = Array.from(Buffer.from(b64Clean, "base64"));
+      const vUrl2 = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/llava-hf/llava-1.5-7b-hf";
+      const vRes2 = await fetchFast(vUrl2, {
+        method: "POST",
+        headers: {
+          "Authorization": "Bearer " + apiToken,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({ image: imgBytes, prompt: promptText, max_tokens: 512 })
+      }, 8500);
+      if (vRes2.ok) {
+        const j2 = await vRes2.json();
+        const r2 = j2 && j2.result && (j2.result.description || j2.result.response);
+        if (r2) return String(r2).trim();
+      }
+      return null;
+    }
+
     const plainMessages = formattedMessages.map(function (m) {
       const textContent = Array.isArray(m.content)
         ? m.content.map(function (c) { return c.text || ""; }).join(" ")
         : String(m.content || "");
       return { role: m.role, content: textContent };
     });
-    const cfHost = "api.cloudflare." + "com";
     const cfUrl = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/meta/llama-3.1-8b-instruct";
     const cfRes = await fetchFast(cfUrl, {
       method: "POST",
@@ -98,7 +149,7 @@ async function askCloudflareFallback(formattedMessages) {
         "Content-Type": "application/json"
       },
       body: JSON.stringify({ messages: plainMessages })
-    }, 6500);
+    }, 7500);
     if (!cfRes.ok) return null;
     const cfJson = await cfRes.json();
     const out = cfJson && cfJson.result && cfJson.result.response;
@@ -195,7 +246,8 @@ async function getActiveGroqModels(host, headers) {
   return new Array(
     "llama-3.1-8b-instant",
     "llama-3.3-70b-versatile",
-    "meta-llama/llama-4-scout-17b-16e-instruct"
+    "meta-llama/llama-4-scout-17b-16e-instruct",
+    "meta-llama/llama-4-maverick-17b-128e-instruct"
   );
 }
 
@@ -311,14 +363,15 @@ export async function handler(event) {
       };
     });
 
-    const formattedMessages = new Array(systemPrompt).concat(cleanHistory);
-    if (imageBase64) {
-      const lastMsg = formattedMessages.at(-1);
-      lastMsg.content = new Array(
-        { type: "text", text: lastMsg.content || "Describe what you see in this image clearly." },
-        { type: "image_url", image_url: { url: imageBase64 } }
-      );
-    }
+    const formattedMessages = imageBase64
+      ? new Array({
+          role: "user",
+          content: new Array(
+            { type: "text", text: lastUserText || "Describe what you see in this image clearly." },
+            { type: "image_url", image_url: { url: imageBase64 } }
+          )
+        })
+      : new Array(systemPrompt).concat(cleanHistory);
 
     const keys = getApiKeys();
     const host = "api." + "groq.com";
@@ -334,9 +387,13 @@ export async function handler(event) {
       const fastPool = allIds.filter(function (id) { return /llama-3\.1-8b-instant/i.test(id); });
       const flagshipPool = allIds.filter(function (id) { return /llama-3\.3-70b|llama-4/i.test(id) && !/guard/i.test(id); });
       const backupPool = allIds.filter(function (id) { return !/whisper|guard|tts|embed|vision|orpheus|safeguard|allam/i.test(id); });
+      const visionPool = Array.from(new Set(new Array(
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-4-maverick-17b-128e-instruct"
+      ).concat(allIds.filter(function (id) { return /llama-4|vision/i.test(id) && !/guard/i.test(id); }))));
 
       const models = imageBase64
-        ? allIds.filter(function (id) { return /llama-4|vision/i.test(id) && !/guard/i.test(id); }).slice(0, 3)
+        ? visionPool.slice(0, 3)
         : Array.from(new Set(isPremier ? flagshipPool.concat(fastPool, backupPool) : fastPool.concat(flagshipPool, backupPool))).slice(0, 4);
 
       for (const model of models) {
@@ -350,7 +407,7 @@ export async function handler(event) {
               temperature: 0.65,
               max_tokens: 950
             })
-          }, 5500);
+          }, 8000);
 
           const data = await response.json();
           if (response.ok) {
@@ -378,21 +435,19 @@ export async function handler(event) {
       }
     }
 
-    if (!imageBase64) {
-      const cfReply = await askCloudflareFallback(formattedMessages);
-      if (cfReply) {
-        return {
-          statusCode: 200,
-          headers: corsHeaders,
-          body: JSON.stringify({ reply: cfReply })
-        };
-      }
+    const cfReply = await askCloudflareFallback(formattedMessages, imageBase64);
+    if (cfReply) {
+      return {
+        statusCode: 200,
+        headers: corsHeaders,
+        body: JSON.stringify({ reply: cfReply })
+      };
     }
 
     return {
       statusCode: 200,
       headers: corsHeaders,
-      body: JSON.stringify({ reply: "API Notice: " + (lastError || "Check GROQ_API_KEY in Netlify Environment Variables.") })
+      body: JSON.stringify({ reply: "API Notice: " + (lastError || "Could not analyze image right now.") })
     };
   } catch (error) {
     return {
