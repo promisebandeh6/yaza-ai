@@ -14,7 +14,7 @@ function getApiKeys() {
 
 async function fetchFast(url, options, ms) {
   const controller = new AbortController();
-  const timer = setTimeout(function () { controller.abort(); }, ms || 8500);
+  const timer = setTimeout(function () { controller.abort(); }, ms || 8000);
   try {
     return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
   } finally {
@@ -40,7 +40,7 @@ async function verifyFirebaseUser(authHeader) {
 
 async function fetchUrlContent(targetUrl, ua) {
   try {
-    const res = await fetchFast(targetUrl, { headers: ua, redirect: "follow" }, 2800);
+    const res = await fetchFast(targetUrl, { headers: ua, redirect: "follow" }, 2500);
     if (!res.ok) return "";
     const html = await res.text();
     return html
@@ -78,44 +78,100 @@ async function searchLiveWeb(query) {
   return results.slice(0, 3);
 }
 
+async function runCloudflareVision(accountId, apiToken, cfHost, imageBase64, promptText) {
+  const headers = {
+    "Authorization": "Bearer " + apiToken,
+    "Content-Type": "application/json"
+  };
+
+  // 1. Try Cloudflare Llama 3.2 11B Vision Instruct (auto-accepting license if prompted)
+  try {
+    const llamaVisionUrl = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/meta/llama-3.2-11b-vision-instruct";
+    const payload = {
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: promptText },
+            { type: "image_url", image_url: { url: imageBase64 } }
+          ]
+        }
+      ],
+      max_tokens: 512
+    };
+
+    let res1 = await fetchFast(llamaVisionUrl, {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify(payload)
+    }, 8000);
+
+    let raw1 = await res1.text();
+    if (!res1.ok && /agree|license/i.test(raw1)) {
+      await fetchFast(llamaVisionUrl, {
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify({ prompt: "agree" })
+      }, 3000);
+      res1 = await fetchFast(llamaVisionUrl, {
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify(payload)
+      }, 8000);
+      raw1 = await res1.text();
+    }
+
+    if (res1.ok) {
+      const j1 = JSON.parse(raw1);
+      const r1 = j1 && j1.result && (j1.result.response || j1.result.description);
+      if (r1) return { reply: String(r1).trim() };
+    }
+  } catch (e) {}
+
+  // 2. Fallback to Cloudflare LLaVA 1.5 7B HF (raw byte array)
+  try {
+    const b64Clean = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
+    const imgBytes = Array.from(new Uint8Array(Buffer.from(b64Clean, "base64")));
+    const llavaUrl = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/llava-hf/llava-1.5-7b-hf";
+    const res2 = await fetchFast(llavaUrl, {
+      method: "POST",
+      headers: headers,
+      body: JSON.stringify({
+        image: imgBytes,
+        prompt: promptText,
+        max_tokens: 512
+      })
+    }, 8500);
+
+    const raw2 = await res2.text();
+    if (res2.ok) {
+      const j2 = JSON.parse(raw2);
+      const r2 = j2 && j2.result && (j2.result.description || j2.result.response);
+      if (r2) return { reply: String(r2).trim() };
+    }
+    return { error: "Vision (" + res2.status + "): " + raw2.slice(0, 140) };
+  } catch (err) {
+    return { error: "Vision error: " + err.message };
+  }
+}
+
 async function askCloudflareFallback(formattedMessages, imageBase64) {
   const accountId = process.env.CLOUDFLARE_ACCOUNT_ID || "";
   const apiToken = process.env.CLOUDFLARE_API_TOKEN || "";
-  if (!accountId || !apiToken) return null;
+  if (!accountId || !apiToken) {
+    return { error: "CLOUDFLARE_ACCOUNT_ID or CLOUDFLARE_API_TOKEN is missing." };
+  }
   const cfHost = "api.cloudflare." + "com";
 
+  if (imageBase64) {
+    const lastUser = formattedMessages.at(-1);
+    const promptText = Array.isArray(lastUser && lastUser.content)
+      ? ((lastUser.content.find(function (c) { return c.type === "text"; }) || {}).text || "Describe what you see in this image clearly.")
+      : "Describe what you see in this image clearly.";
+    return await runCloudflareVision(accountId, apiToken, cfHost, imageBase64, promptText);
+  }
+
   try {
-    if (imageBase64) {
-      const lastUser = formattedMessages.at(-1);
-      const promptText = Array.isArray(lastUser.content)
-        ? (lastUser.content.find(function (c) { return c.type === "text"; })?.text || "Describe what you see in this photo clearly.")
-        : "Describe what you see in this photo clearly.";
-
-      const b64Clean = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
-      const imgBytes = Array.from(Buffer.from(b64Clean, "base64"));
-
-      const vUrl = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/llava-hf/llava-1.5-7b-hf";
-      const vRes = await fetchFast(vUrl, {
-        method: "POST",
-        headers: {
-          "Authorization": "Bearer " + apiToken,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          image: imgBytes,
-          prompt: promptText,
-          max_tokens: 512
-        })
-      }, 9000);
-
-      if (vRes.ok) {
-        const j = await vRes.json();
-        const r = j && j.result && (j.result.description || j.result.response);
-        if (r) return String(r).trim();
-      }
-      return null;
-    }
-
     const plainMessages = formattedMessages.map(function (m) {
       const textContent = Array.isArray(m.content)
         ? m.content.map(function (c) { return c.text || ""; }).join(" ")
@@ -131,12 +187,15 @@ async function askCloudflareFallback(formattedMessages, imageBase64) {
       },
       body: JSON.stringify({ messages: plainMessages })
     }, 7500);
-    if (!cfRes.ok) return null;
-    const cfJson = await cfRes.json();
-    const out = cfJson && cfJson.result && cfJson.result.response;
-    return out ? String(out).trim() : null;
+    const raw = await cfRes.text();
+    if (cfRes.ok) {
+      const cfJson = JSON.parse(raw);
+      const out = cfJson && cfJson.result && cfJson.result.response;
+      if (out) return { reply: String(out).trim() };
+    }
+    return { error: "CF Text (" + cfRes.status + "): " + raw.slice(0, 140) };
   } catch (e) {
-    return null;
+    return { error: "CF Exception: " + e.message };
   }
 }
 
@@ -257,7 +316,16 @@ export async function handler(event) {
       };
     }
 
-    const bodyData = JSON.parse(event.body || "{}");
+    let bodyData = {};
+    try {
+      bodyData = JSON.parse(event.body || "{}");
+    } catch (e) {
+      return {
+        statusCode: 200,
+        headers: corsHeaders,
+        body: JSON.stringify({ reply: "Invalid request format. Please resend your message." })
+      };
+    }
 
     if (bodyData.action === "create_checkout") {
       const origin = event.headers.origin || event.headers.Origin || "";
@@ -265,7 +333,7 @@ export async function handler(event) {
       return { statusCode: 200, headers: corsHeaders, body: JSON.stringify(checkout) };
     }
 
-    const messages = bodyData.messages || new Array();
+    const messages = Array.isArray(bodyData.messages) ? bodyData.messages : new Array();
     const imageBase64 = bodyData.imageBase64 || null;
     const docContext = bodyData.docContext || null;
     const userMemory = bodyData.userMemory || "";
@@ -278,7 +346,7 @@ export async function handler(event) {
     const ua = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36" };
     const urlMatch = lastUserText.match(/https?:\/\/[^\s)]+/i);
     let urlPageContext = "";
-    if (urlMatch) {
+    if (urlMatch && !imageBase64) {
       const pageText = await fetchUrlContent(urlMatch.at(0), ua);
       if (pageText) {
         urlPageContext = "\n\n[WEBPAGE CONTENT]\n" + pageText;
@@ -293,7 +361,7 @@ export async function handler(event) {
         }).join("\n")
       : "";
 
-    const cacheKey = (!imageBase64 && !docContext && !userMemory && !webHits.length && !urlPageContext && messages.length <= 2)
+    const cacheKey = (!imageBase64 && !docContext && !userMemory && !webHits.length && !urlPageContext && messages.length <= 2 && lastUserText)
       ? lastUserText.toLowerCase()
       : null;
 
@@ -366,10 +434,10 @@ export async function handler(event) {
       const fastPool = allIds.filter(function (id) { return /llama-3\.1-8b-instant/i.test(id); });
       const flagshipPool = allIds.filter(function (id) { return /llama-3\.3-70b|llama-4/i.test(id) && !/guard/i.test(id); });
       const backupPool = allIds.filter(function (id) { return !/whisper|guard|tts|embed|vision|orpheus|safeguard|allam/i.test(id); });
-      const visionPool = allIds.filter(function (id) { return /vision|llama-4/i.test(id) && !/guard/i.test(id); });
+      const visionPool = allIds.filter(function (id) { return /vision|llama-4|scout|maverick|pixtral|llava/i.test(id) && !/guard/i.test(id); });
 
       const models = imageBase64
-        ? visionPool.slice(0, 2)
+        ? visionPool.slice(0, 3)
         : Array.from(new Set(isPremier ? flagshipPool.concat(fastPool, backupPool) : fastPool.concat(flagshipPool, backupPool))).slice(0, 4);
 
       for (const model of models) {
@@ -383,7 +451,7 @@ export async function handler(event) {
               temperature: 0.65,
               max_tokens: 950
             })
-          }, 7000);
+          }, 7500);
 
           const data = await response.json();
           if (response.ok) {
@@ -411,19 +479,19 @@ export async function handler(event) {
       }
     }
 
-    const cfReply = await askCloudflareFallback(formattedMessages, imageBase64);
-    if (cfReply) {
+    const cfOut = await askCloudflareFallback(formattedMessages, imageBase64);
+    if (cfOut && cfOut.reply) {
       return {
         statusCode: 200,
         headers: corsHeaders,
-        body: JSON.stringify({ reply: cfReply })
+        body: JSON.stringify({ reply: cfOut.reply })
       };
     }
 
     return {
       statusCode: 200,
       headers: corsHeaders,
-      body: JSON.stringify({ reply: "API Notice: " + (lastError || "Could not analyze image right now.") })
+      body: JSON.stringify({ reply: "API Notice: " + (lastError || (cfOut && cfOut.error) || "Please try again in a moment.") })
     };
   } catch (error) {
     return {
