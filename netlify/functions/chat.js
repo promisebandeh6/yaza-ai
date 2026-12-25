@@ -12,9 +12,13 @@ function getApiKeys() {
     .filter(Boolean);
 }
 
+function sleep(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, ms); });
+}
+
 async function fetchFast(url, options, ms) {
   const controller = new AbortController();
-  const timer = setTimeout(function () { controller.abort(); }, ms || 3500);
+  const timer = setTimeout(function () { controller.abort(); }, ms || 4000);
   try {
     return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
   } finally {
@@ -49,7 +53,7 @@ async function fetchUrlContent(targetUrl, ua) {
       .replace(/<[^>]+>/g, " ")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, 2200);
+      .slice(0, 2000);
   } catch (e) {
     return "";
   }
@@ -117,12 +121,12 @@ async function createStripeSession(plan, cycle, email, origin) {
 }
 
 function selectRelevantChunks(fullDoc, userQuery, maxChars) {
-  maxChars = maxChars || 2800;
+  maxChars = maxChars || 2400;
   if (!fullDoc) return "";
   if (fullDoc.length <= maxChars) return fullDoc;
 
   const chunks = new Array();
-  const chunkSize = 900;
+  const chunkSize = 800;
   for (let i = 0; i < fullDoc.length; i += chunkSize) {
     chunks.push({ index: i, text: fullDoc.slice(i, i + chunkSize) });
   }
@@ -152,7 +156,7 @@ async function getActiveGroqModels(host, headers) {
   if (cachedModels && (now - cachedModelsAt) < 600000) {
     return cachedModels;
   }
-  const modelsRes = await fetchFast("https://" + host + "/openai/v1/models", { headers: headers }, 2500);
+  const modelsRes = await fetchFast("https://" + host + "/openai/v1/models", { headers: headers }, 3000);
   const modelsData = await modelsRes.json();
   if (!modelsRes.ok) {
     throw new Error((modelsData.error && modelsData.error.message) || "Invalid Groq API Key");
@@ -231,7 +235,7 @@ export async function handler(event) {
     const webHits = needsSearch ? await searchLiveWeb(lastUserText) : new Array();
     const webContextBlock = webHits.length
       ? "\n\n[WEB RESULTS]\n" + webHits.map(function (w, idx) {
-          return (idx + 1) + ". " + w.title + ": " + w.snippet.slice(0, 220) + (w.url ? " (" + w.url + ")" : "");
+          return (idx + 1) + ". " + w.title + ": " + w.snippet.slice(0, 200) + (w.url ? " (" + w.url + ")" : "");
         }).join("\n")
       : "";
 
@@ -264,11 +268,11 @@ export async function handler(event) {
     ).join("\n");
 
     const memoryBlock = (userMemory && userMemory.trim())
-      ? "\n[MEMORY]\n" + userMemory.trim().slice(0, isPremier ? 1200 : 600)
+      ? "\n[MEMORY]\n" + userMemory.trim().slice(0, 600)
       : "";
 
     const relevantDoc = (docContext && docContext.content)
-      ? "\n[FILE: " + docContext.name + "]\n" + selectRelevantChunks(docContext.content, lastUserText, isPremier ? 4200 : 2600)
+      ? "\n[FILE: " + docContext.name + "]\n" + selectRelevantChunks(docContext.content, lastUserText, 2400)
       : "";
 
     const systemPrompt = {
@@ -276,9 +280,8 @@ export async function handler(event) {
       content: systemText + memoryBlock + urlPageContext + webContextBlock + relevantDoc
     };
 
-    const historyDepth = isPremier ? 6 : 4;
-    const cleanHistory = messages.slice(-historyDepth).map(function (m, idx, arr) {
-      const limit = idx === arr.length - 1 ? 1800 : 450;
+    const cleanHistory = messages.slice(-4).map(function (m, idx, arr) {
+      const limit = idx === arr.length - 1 ? 1500 : 350;
       return {
         role: m.role === "assistant" ? "assistant" : "user",
         content: String(m.content || "").slice(0, limit)
@@ -313,23 +316,37 @@ export async function handler(event) {
 
       const fastPool = allIds.filter(function (id) { return /llama-3\.1-8b-instant/i.test(id); });
       const flagshipPool = allIds.filter(function (id) { return /llama-3\.3-70b|llama-4/i.test(id) && !/guard/i.test(id); });
-      const backupPool = allIds.filter(function (id) { return /compound|llama/i.test(id) && !/whisper|guard|tts|embed|vision|orpheus|safeguard|allam|qwen/i.test(id); });
+      const backupPool = allIds.filter(function (id) { return !/whisper|guard|tts|embed|vision|orpheus|safeguard|allam/i.test(id); });
 
       const models = imageBase64
-        ? allIds.filter(function (id) { return /llama-4|vision/i.test(id) && !/guard/i.test(id); }).slice(0, 2)
-        : Array.from(new Set(isPremier ? flagshipPool.concat(fastPool, backupPool) : fastPool.concat(flagshipPool, backupPool))).slice(0, 4);
+        ? allIds.filter(function (id) { return /llama-4|vision/i.test(id) && !/guard/i.test(id); }).slice(0, 3)
+        : Array.from(new Set(isPremier ? flagshipPool.concat(fastPool, backupPool) : fastPool.concat(flagshipPool, backupPool))).slice(0, 5);
 
       for (const model of models) {
-        const response = await fetchFast("https://" + host + "/openai/v1/chat/completions", {
+        let response = await fetchFast("https://" + host + "/openai/v1/chat/completions", {
           method: "POST",
           headers: headers,
           body: JSON.stringify({
             model: model,
             messages: formattedMessages,
             temperature: 0.65,
-            max_tokens: isPremier ? 1400 : 1024
+            max_tokens: 950
           })
         }, 6500);
+
+        if (response.status === 429) {
+          await sleep(1200);
+          response = await fetchFast("https://" + host + "/openai/v1/chat/completions", {
+            method: "POST",
+            headers: headers,
+            body: JSON.stringify({
+              model: model,
+              messages: formattedMessages,
+              temperature: 0.65,
+              max_tokens: 950
+            })
+          }, 6500);
+        }
 
         const data = await response.json();
         if (response.ok) {
@@ -350,15 +367,14 @@ export async function handler(event) {
           };
         }
 
-        lastError = (data.error && data.error.message) || "";
-        if (response.status === 429 || response.status === 413) continue;
+        lastError = (data.error && data.error.message) || ("HTTP " + response.status);
       }
     }
 
     return {
       statusCode: 200,
       headers: corsHeaders,
-      body: JSON.stringify({ reply: "API Notice: " + (lastError || "Please resend in 2 seconds.") })
+      body: JSON.stringify({ reply: "API Notice: " + (lastError || "All models busy, please try again.") })
     };
   } catch (error) {
     return {
