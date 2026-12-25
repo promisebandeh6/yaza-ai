@@ -42,7 +42,6 @@ async function verifyFirebaseUser(authHeader) {
     }, 3000);
     return res.ok;
   } catch (e) {
-    // Allow graceful fallback if Google auth lookup briefly times out
     return true;
   }
 }
@@ -226,7 +225,6 @@ async function runCloudflareVision(accountId, apiToken, cfHost, imageBase64, pro
     "Content-Type": "application/json"
   };
 
-  // Primary Cloudflare Vision: Meta Llama 3.2 11B Vision Instruct (with automatic license agreement)
   try {
     const llamaVisionUrl = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/meta/llama-3.2-11b-vision-instruct";
     const visionPayload = {
@@ -270,7 +268,6 @@ async function runCloudflareVision(accountId, apiToken, cfHost, imageBase64, pro
     }
   } catch (e) {}
 
-  // Secondary Cloudflare Vision: LLaVA 1.5 7B HF (byte array input)
   try {
     const b64Clean = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
     const imgBytes = Array.from(new Uint8Array(Buffer.from(b64Clean, "base64")));
@@ -401,7 +398,8 @@ function buildSystemPrompt(today, userTier, userMemory, urlPageContext, webConte
     "1. Language Fluency: Always reply in clear, natural English unless the user writes in another language (such as Chichewa, Chitumbuka, Chiyao, or Swahili). When replying in Chichewa, Chitumbuka, or Chiyao, use warm, authentic everyday Malawian expressions.",
     "2. Code Formatting: Always enclose code snippets inside fenced Markdown code blocks with language tags (" + FENCE + "python, " + FENCE + "javascript, " + FENCE + "html, " + FENCE + "css, etc.).",
     "3. Clarity & Structure: Use crisp headings, bullet points, and Markdown tables when comparing items or presenting multi-step guides.",
-    "4. Creator Attribution Rule: Never mention who built or created you during normal conversations. ONLY when the user explicitly asks who built, created, made, developed, owns, or founded you, reply clearly: \"I was built by Promise Bande, a student at the Malawi University of Science and Technology (MUST).\""
+    "4. Creator Attribution Rule: Never mention who built or created you during normal conversations. ONLY when the user explicitly asks who built, created, made, developed, owns, or founded you, reply clearly: \"I was built by Promise Bande, a student at the Malawi University of Science and Technology (MUST).\"",
+    "5. Universal Intent Awareness & Zero Deception: Users come from all educational backgrounds and may write with any kind of spelling mistakes, missing spaces, phonetic spellings, broken grammar, or mixed languages. Always infer their true intended meaning gracefully without judging, refusing benign requests, or pointing out grammar errors. Never pretend to generate a picture or video in plain text; if a user asks for a picture or video without specifying what should be in it, politely ask them what they want to see so they can answer and receive the real media."
   ].join("\n");
 
   const memorySection = (userMemory && userMemory.trim())
@@ -474,7 +472,6 @@ export async function handler(event) {
     const lastMsgObj = messages.at(-1);
     const lastUserText = String((lastMsgObj && lastMsgObj.content) || "").trim();
 
-    // 1. Optional URL extraction
     const urlMatch = !imageBase64 ? lastUserText.match(/https?:\/\/[^\s)]+/i) : null;
     let urlPageContext = "";
     if (urlMatch) {
@@ -484,7 +481,6 @@ export async function handler(event) {
       }
     }
 
-    // 2. Optional live web search for time-sensitive or factual queries
     const shouldSearchWeb = !imageBase64 &&
       !docContext &&
       !urlPageContext &&
@@ -498,7 +494,6 @@ export async function handler(event) {
         }).join("\n")
       : "";
 
-    // 3. Fast memory cache check for standalone text queries
     const cacheKey = (!imageBase64 && !docContext && !userMemory && !webHits.length && !urlPageContext && messages.length <= 2 && lastUserText)
       ? (userTier + "::" + lastUserText.toLowerCase())
       : null;
@@ -511,7 +506,6 @@ export async function handler(event) {
       };
     }
 
-    // 4. Assemble system instructions + document context + trimmed conversation history
     const today = new Date().toLocaleDateString("en-US", {
       weekday: "long",
       year: "numeric",
@@ -549,7 +543,6 @@ export async function handler(event) {
         ]
       : [systemPrompt].concat(cleanHistory);
 
-    // 5. Execute Groq inference with multi-key & multi-model fallback
     const groqKeys = getGroqApiKeys();
     const groqHost = "api." + "groq.com";
     let lastError = "";
@@ -618,7 +611,6 @@ export async function handler(event) {
       }
     }
 
-    // 6. Automatic Cloudflare Workers AI Backup (Text & Vision)
     const cfFallback = await runCloudflareFallback(formattedMessages, imageBase64);
     if (cfFallback && cfFallback.reply) {
       return {
