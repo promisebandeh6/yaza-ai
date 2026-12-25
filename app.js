@@ -99,6 +99,12 @@
   let billingCycle = "monthly";
   let selectedPlan = "Pro";
 
+  function getEffectiveTier() {
+    const email = (currentUser && currentUser.email || "").toLowerCase().trim();
+    if (UNLIMITED_EMAILS.has(email)) return "Premier";
+    return userPlan || "Free";
+  }
+
   function isUnlimitedUser() {
     const email = (currentUser && currentUser.email || "").toLowerCase().trim();
     if (UNLIMITED_EMAILS.has(email)) return true;
@@ -130,7 +136,7 @@
     }
     currentPlanBadge.style.display = "inline-block";
     if (/^Pro|^Premier/i.test(userPlan)) {
-      currentPlanBadge.textContent = userPlan;
+      currentPlanBadge.textContent = "⚡ Yaza " + userPlan;
       return;
     }
     const left = Math.max(0, USER_REQUEST_LIMIT - getUsedCount());
@@ -160,10 +166,58 @@
     return currentUser.idToken || "";
   }
 
+  async function saveTierToCloud(planName, provider, txRef) {
+    userPlan = planName;
+    localStorage.setItem("yaza_user_plan", userPlan);
+    updatePlanBadge();
+    if (!currentUser || !currentUser.idToken) return;
+    try {
+      const token = await getValidIdToken();
+      await fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + currentUser.uid + "/profile/tier", {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          "Authorization": "Bearer " + token
+        },
+        body: JSON.stringify({
+          fields: {
+            plan: { stringValue: planName },
+            cycle: { stringValue: billingCycle },
+            provider: { stringValue: provider || "Direct" },
+            txRef: { stringValue: txRef || "" },
+            email: { stringValue: currentUser.email || "" },
+            updatedAt: { stringValue: new Date().toISOString() }
+          }
+        })
+      });
+    } catch (e) {}
+  }
+
   async function loadCloudData(user) {
     if (!user || !user.idToken) return;
     try {
       const token = await getValidIdToken();
+      const urlParams = new URLSearchParams(window.location.search);
+      const returnedPlan = urlParams.get("plan");
+      if (returnedPlan && /^(Pro|Premier)$/i.test(returnedPlan)) {
+        const cleanPlan = returnedPlan[0].toUpperCase() + returnedPlan.slice(1).toLowerCase();
+        await saveTierToCloud(cleanPlan, "Stripe", "stripe_checkout");
+        window.history.replaceState({}, document.title, window.location.pathname);
+      } else {
+        const tierRes = await fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + user.uid + "/profile/tier", {
+          headers: { "Authorization": "Bearer " + token }
+        });
+        if (tierRes.ok) {
+          const tierDoc = await tierRes.json();
+          const cloudPlan = tierDoc.fields && tierDoc.fields.plan && tierDoc.fields.plan.stringValue;
+          if (cloudPlan) {
+            userPlan = cloudPlan;
+            localStorage.setItem("yaza_user_plan", userPlan);
+            updatePlanBadge();
+          }
+        }
+      }
+
       const res = await fetch("https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + user.uid + "/chats", {
         headers: { "Authorization": "Bearer " + token }
       });
@@ -333,17 +387,18 @@
     }
   };
 
-  confirmLocalPayBtn.onclick = function () {
+  confirmLocalPayBtn.onclick = async function () {
     const ref = document.getElementById("localTxRef").value.trim();
+    const provider = document.getElementById("localProvider").value;
     if (ref.length < 4) {
       payStatusMsg.textContent = "Please enter a valid Transaction ID.";
       return;
     }
-    userPlan = selectedPlan;
-    localStorage.setItem("yaza_user_plan", userPlan);
-    updatePlanBadge();
+    confirmLocalPayBtn.disabled = true;
+    await saveTierToCloud(selectedPlan, provider, ref);
+    confirmLocalPayBtn.disabled = false;
     payModal.classList.remove("open");
-    appendBubble("✅ **Yaza " + userPlan + "** activated! Ref: " + TICK + ref + TICK + ". Unlimited requests unlocked.", "ai");
+    appendBubble("✅ **Yaza " + selectedPlan + "** activated via " + provider + "! Ref: " + TICK + ref + TICK + ". Unlimited requests and cloud tier sync are now active.", "ai");
   };
 
   menuRenameBtn.onclick = function () {
@@ -893,7 +948,8 @@
         messages: s.messages,
         imageBase64: imgSend,
         docContext: s.docContext || null,
-        userMemory: userMemoryNotes || ""
+        userMemory: userMemoryNotes || "",
+        userTier: getEffectiveTier()
       });
 
       let res = await fetch("/.netlify/functions/chat", {
