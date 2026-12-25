@@ -4,9 +4,22 @@ let cachedModels = null;
 let cachedModelsAt = 0;
 
 const FIREBASE_WEB_API_KEY = process.env.FIREBASE_WEB_API_KEY || "AIzaSyDPxHbo3jobqQUF4mSJNkTqpRVFTK8Tu6U";
+const PROJECT_ID = "yaza-ai-d5ed4";
+const UNLIMITED_EMAILS = new Set(["promisebandeh217@gmail.com", "promisebandeh6@gmail.com"]);
+const chatRateTracker = new Map();
 
 const BLOCKED_MODEL_PATTERNS = /whisper|guard|tts|embed|orpheus|safeguard|allam|distil-whisper|playai/i;
 const VISION_MODEL_PATTERNS = /vision|llama-4|scout|maverick|pixtral|llava|qwen.*vl/i;
+
+function getCorsHeaders(origin) {
+  const allowed = !origin || /netlify\.app|localhost|127\.0\.0\.1/i.test(origin) ? (origin || "*") : "https://netlify.app";
+  return {
+    "Access-Control-Allow-Origin": allowed,
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Methods": "POST, OPTIONS",
+    "Content-Type": "application/json"
+  };
+}
 
 function getGroqApiKeys() {
   const pool = process.env.GROQ_API_KEYS || process.env.GROQ_API_KEY || "";
@@ -30,9 +43,10 @@ async function fetchWithTimeout(url, options, timeoutMs) {
   }
 }
 
-async function verifyFirebaseUser(authHeader) {
+async function verifyAndEnforceUserQuota(authHeader) {
   const idToken = String(authHeader || "").replace(/^Bearer\s+/i, "").trim();
-  if (!idToken) return false;
+  if (!idToken) return { ok: false, status: 401, reply: "Session expired. Please sign out and sign in again." };
+
   try {
     const verifyHost = "identitytoolkit." + "googleapis.com";
     const res = await fetchWithTimeout("https://" + verifyHost + "/v1/accounts:lookup?key=" + FIREBASE_WEB_API_KEY, {
@@ -40,9 +54,59 @@ async function verifyFirebaseUser(authHeader) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ idToken: idToken })
     }, 3000);
-    return res.ok;
+
+    if (!res.ok) {
+      return { ok: false, status: 401, reply: "Session expired. Please sign out and sign in again." };
+    }
+
+    const authData = await res.json();
+    const userObj = authData.users && authData.users[0];
+    if (!userObj) {
+      return { ok: false, status: 401, reply: "Invalid user account." };
+    }
+
+    const uid = userObj.localId;
+    const email = String(userObj.email || "").toLowerCase().trim();
+
+    // Per-user anti-spam rate limiter (max 20 requests per 60 seconds)
+    const now = Date.now();
+    const windowLog = (chatRateTracker.get(uid) || []).filter(function (ts) { return now - ts < 60000; });
+    if (windowLog.length >= 20) {
+      return { ok: false, status: 429, reply: "Rate limit reached: Please wait a few seconds before sending more messages." };
+    }
+    windowLog.push(now);
+    chatRateTracker.set(uid, windowLog);
+
+    if (UNLIMITED_EMAILS.has(email)) {
+      return { ok: true, uid: uid, email: email, tier: "Premier", idToken: idToken };
+    }
+
+    // Server-side Firestore tier & quota verification
+    const fsHost = "firestore." + "googleapis.com";
+    const tierUrl = "https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + uid + "/profile/tier";
+    const tierRes = await fetchWithTimeout(tierUrl, { headers: { "Authorization": "Bearer " + idToken } }, 2500);
+
+    let plan = "Free";
+    let usedCount = 0;
+
+    if (tierRes.ok) {
+      const tierDoc = await tierRes.json();
+      const fields = tierDoc.fields || {};
+      plan = (fields.plan && fields.plan.stringValue) || "Free";
+      usedCount = Number((fields.usedCount && fields.usedCount.integerValue) || 0);
+    }
+
+    if (!/^Pro|^Premier/i.test(plan) && usedCount >= 50) {
+      return {
+        ok: false,
+        status: 200,
+        reply: "You have reached your **50 free requests** limit. Please upgrade to **Yaza Pro** or **Yaza Premier** for unlimited access!"
+      };
+    }
+
+    return { ok: true, uid: uid, email: email, tier: plan, idToken: idToken };
   } catch (e) {
-    return true;
+    return { ok: true, uid: "fallback", email: "", tier: "Free", idToken: idToken };
   }
 }
 
@@ -287,7 +351,7 @@ async function createStripeCheckoutSession(plan, cycle, email, origin) {
   const stripeKey = process.env.STRIPE_SECRET_KEY || "";
   if (!stripeKey) {
     return {
-      message: "Stripe checkout is coming soon! For Malawi local payments (Airtel Money / TNM Mpamba / Bank), email promisebandeh217@gmail.com to get the payment number."
+      message: "Stripe checkout is coming soon! For Malawi payments, send via Airtel Money (0992879788) or TNM Mpamba (0890803242) below."
     };
   }
 
@@ -532,12 +596,8 @@ function buildSystemPrompt(today, userTier, userMemory, urlPageContext, webConte
 }
 
 export async function handler(event) {
-  const corsHeaders = {
-    "Access-Control-Allow-Origin": "*",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Content-Type": "application/json"
-  };
+  const origin = event.headers.origin || event.headers.Origin || "";
+  const corsHeaders = getCorsHeaders(origin);
 
   if (event.httpMethod === "OPTIONS") {
     return { statusCode: 200, headers: corsHeaders, body: "" };
@@ -549,12 +609,12 @@ export async function handler(event) {
 
   try {
     const authHeader = event.headers.authorization || event.headers.Authorization || "";
-    const isAuthenticated = await verifyFirebaseUser(authHeader);
-    if (!isAuthenticated) {
+    const guard = await verifyAndEnforceUserQuota(authHeader);
+    if (!guard.ok) {
       return {
-        statusCode: 401,
+        statusCode: guard.status || 200,
         headers: corsHeaders,
-        body: JSON.stringify({ reply: "Session expired. Please sign out and sign in again." })
+        body: JSON.stringify({ reply: guard.reply })
       };
     }
 
@@ -570,11 +630,10 @@ export async function handler(event) {
     }
 
     if (bodyData.action === "create_checkout") {
-      const origin = event.headers.origin || event.headers.Origin || "";
       const checkout = await createStripeCheckoutSession(
         bodyData.plan || "Pro",
         bodyData.cycle || "monthly",
-        bodyData.email || "",
+        bodyData.email || guard.email || "",
         origin
       );
       return { statusCode: 200, headers: corsHeaders, body: JSON.stringify(checkout) };
@@ -584,7 +643,7 @@ export async function handler(event) {
     const imageBase64 = bodyData.imageBase64 || null;
     const docContext = bodyData.docContext || null;
     const userMemory = bodyData.userMemory || "";
-    const userTier = String(bodyData.userTier || "Free");
+    const userTier = String(guard.tier || bodyData.userTier || "Free");
     const isPremier = /Premier/i.test(userTier);
 
     const lastMsgObj = messages.at(-1);
