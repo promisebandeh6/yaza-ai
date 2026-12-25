@@ -46,7 +46,25 @@ async function verifyFirebaseUser(authHeader) {
   }
 }
 
-async function extractWebpageText(targetUrl) {
+function cleanHtmlToText(html, maxChars) {
+  const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+  const pageTitle = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim() : "";
+  const cleaned = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
+    .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#39;/gi, "'")
+    .replace(/\s+/g, " ")
+    .trim();
+  return (pageTitle ? "Title: " + pageTitle + " | " : "") + cleaned.slice(0, maxChars || 2400);
+}
+
+async function extractWebpageText(targetUrl, maxChars) {
   try {
     const ua = {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
@@ -55,33 +73,67 @@ async function extractWebpageText(targetUrl) {
     const res = await fetchWithTimeout(targetUrl, { headers: ua, redirect: "follow" }, 2600);
     if (!res.ok) return "";
     const html = await res.text();
-    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-    const pageTitle = titleMatch ? titleMatch[1].replace(/\s+/g, " ").trim() : "";
-    const cleaned = html
-      .replace(/<script[\s\S]*?<\/script>/gi, " ")
-      .replace(/<style[\s\S]*?<\/style>/gi, " ")
-      .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
-      .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/&nbsp;/gi, " ")
-      .replace(/&amp;/gi, "&")
-      .replace(/&quot;/gi, "\"")
-      .replace(/\s+/g, " ")
-      .trim();
-    return (pageTitle ? "Page Title: " + pageTitle + "\n" : "") + cleaned.slice(0, 2400);
+    return cleanHtmlToText(html, maxChars || 2400);
   } catch (e) {
     return "";
   }
 }
 
-async function searchLiveKnowledge(query) {
-  const ua = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36" };
-  const wikiHost = "en.wikipedia." + "org";
-  const ddgHost = "api.duckduckgo." + "com";
+async function searchLiveWeb(query) {
+  const ua = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+    "Accept-Language": "en-US,en;q=0.9"
+  };
 
+  // 1. Live Web Search Snippets via DuckDuckGo Lite / HTML
+  const ddgWebTask = (async function () {
+    try {
+      const liteHost = "lite.duckduckgo." + "com";
+      const res = await fetchWithTimeout("https://" + liteHost + "/lite/", {
+        method: "POST",
+        headers: Object.assign({}, ua, { "Content-Type": "application/x-www-form-urlencoded" }),
+        body: "q=" + encodeURIComponent(query)
+      }, 2800);
+      if (!res.ok) return [];
+      const html = await res.text();
+      const snippets = [];
+      const linkRegex = /<a[^>]+class=['"]result-link['"][^>]*href=['"]([^'"]+)['"][^>]*>([\s\S]*?)<\/a>/gi;
+      const snipRegex = /<td[^>]+class=['"]result-snippet['"][^>]*>([\s\S]*?)<\/td>/gi;
+
+      const links = [];
+      let m;
+      while ((m = linkRegex.exec(html)) !== null && links.length < 4) {
+        links.push({
+          url: m[1],
+          title: m[2].replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim()
+        });
+      }
+
+      const texts = [];
+      let s;
+      while ((s = snipRegex.exec(html)) !== null && texts.length < 4) {
+        texts.push(s[1].replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&").replace(/\s+/g, " ").trim());
+      }
+
+      for (let i = 0; i < Math.max(links.length, texts.length); i++) {
+        const title = (links[i] && links[i].title) || query;
+        const snippet = texts[i] || "";
+        const url = (links[i] && links[i].url) || "";
+        if (snippet || title) {
+          snippets.push({ title: title, snippet: snippet, url: url });
+        }
+      }
+      return snippets;
+    } catch (e) {
+      return [];
+    }
+  })();
+
+  // 2. Wikipedia Live Knowledge Search
   const wikiTask = (async function () {
     try {
-      const wUrl = "https://" + wikiHost + "/w/api.php?action=query&list=search&srsearch=" + encodeURIComponent(query) + "&srlimit=3&format=json&origin=*";
+      const wikiHost = "en.wikipedia." + "org";
+      const wUrl = "https://" + wikiHost + "/w/api.php?action=query&list=search&srsearch=" + encodeURIComponent(query) + "&srlimit=2&format=json&origin=*";
       const wRes = await fetchWithTimeout(wUrl, { headers: ua }, 2200);
       if (!wRes.ok) return [];
       const wData = await wRes.json();
@@ -98,10 +150,12 @@ async function searchLiveKnowledge(query) {
     }
   })();
 
-  const ddgTask = (async function () {
+  // 3. DuckDuckGo Instant Answer API
+  const ddgApiTask = (async function () {
     try {
+      const ddgHost = "api.duckduckgo." + "com";
       const dUrl = "https://" + ddgHost + "/?q=" + encodeURIComponent(query) + "&format=json&no_html=1&skip_disambig=1";
-      const dRes = await fetchWithTimeout(dUrl, { headers: ua }, 2200);
+      const dRes = await fetchWithTimeout(dUrl, { headers: ua }, 2000);
       if (!dRes.ok) return [];
       const dData = await dRes.json();
       const out = [];
@@ -112,35 +166,33 @@ async function searchLiveKnowledge(query) {
           url: dData.AbstractURL || ""
         });
       }
-      const related = Array.isArray(dData.RelatedTopics) ? dData.RelatedTopics : [];
-      for (let i = 0; i < Math.min(related.length, 2); i++) {
-        const item = related[i];
-        if (item && item.Text) {
-          out.push({
-            title: item.Text.split(" - ")[0] || query,
-            snippet: String(item.Text).trim(),
-            url: item.FirstURL || ""
-          });
-        }
-      }
       return out;
     } catch (e) {
       return [];
     }
   })();
 
-  const settled = await Promise.all([wikiTask, ddgTask]);
-  const combined = settled[0].concat(settled[1]);
+  const settled = await Promise.all([ddgWebTask, wikiTask, ddgApiTask]);
+  const combined = settled[0].concat(settled[1], settled[2]);
   const seen = new Set();
   const unique = [];
   for (const r of combined) {
-    const key = r.title.toLowerCase();
+    const key = (r.title + "::" + r.snippet.slice(0, 40)).toLowerCase();
     if (!seen.has(key) && r.snippet) {
       seen.add(key);
       unique.push(r);
     }
   }
-  return unique.slice(0, 4);
+  return unique.slice(0, 6);
+}
+
+function shouldTriggerLiveSearch(text) {
+  const clean = text.trim();
+  if (clean.length < 3) return false;
+  // Skip pure casual greetings
+  if (/^(hi|hello|hey|muli bwanji|moni|yewo|thanks|thank you|ok|okay|zikomo)$/i.test(clean)) return false;
+  // Trigger live search for factual, current, social media, subscriber, numeric, news, or entity questions
+  return /\b(how many|subscribers|followers|views|net worth|age|born|who|what|when|where|which|latest|news|today|now|current|currently|2024|2025|2026|price|cost|rate|exchange|score|match|president|minister|capital|population|youtube|tiktok|instagram|facebook|x|twitter|spotify|malawi|blantyre|lilongwe|must|stats|statistics|rank|top|best)\b/i.test(clean) || /\?$/.test(clean);
 }
 
 function selectRelevantDocumentChunks(fullDoc, userQuery, maxChars) {
@@ -190,7 +242,7 @@ async function createStripeCheckoutSession(plan, cycle, email, origin) {
     ? (isYearly ? 9000 : 900)
     : (isYearly ? 4000 : 400);
 
-  const safeOrigin = origin || "https://netlify.app";
+  const safeOrigin = origin || "https://yaza-ai-ver1.netlify.app";
   const params = new URLSearchParams();
   params.append("mode", "subscription");
   params.append("success_url", safeOrigin + "?plan=" + encodeURIComponent(isPremier ? "Premier" : "Pro"));
@@ -359,12 +411,12 @@ async function getActiveGroqModels(host, headers) {
     }
   } catch (e) {}
   return [
-    "llama-3.1-8b-instant",
-    "llama-3.3-70b-versatile"
+    "llama-3.3-70b-versatile",
+    "llama-3.1-8b-instant"
   ];
 }
 
-function buildPrioritizedModelList(allIds, isImageRequest, isPremier) {
+function buildPrioritizedModelList(allIds, isImageRequest, isPremier, hasWebData) {
   if (isImageRequest) {
     return allIds
       .filter(function (id) { return VISION_MODEL_PATTERNS.test(id) && !BLOCKED_MODEL_PATTERNS.test(id); })
@@ -375,12 +427,13 @@ function buildPrioritizedModelList(allIds, isImageRequest, isPremier) {
     return !BLOCKED_MODEL_PATTERNS.test(id) && !/vision/i.test(id);
   });
 
-  const instantPool = cleanIds.filter(function (id) { return /llama-3\.1-8b-instant/i.test(id); });
   const flagshipPool = cleanIds.filter(function (id) { return /llama-3\.3-70b|llama-4/i.test(id); });
+  const instantPool = cleanIds.filter(function (id) { return /llama-3\.1-8b-instant/i.test(id); });
   const generalPool = cleanIds.filter(function (id) { return !/qwen/i.test(id); });
   const qwenPool = cleanIds.filter(function (id) { return /qwen/i.test(id); });
 
-  const ordered = isPremier
+  // Use flagship 70B/Llama-4 reasoning first when Premier OR when synthesizing live web search data
+  const ordered = (isPremier || hasWebData)
     ? flagshipPool.concat(instantPool, generalPool, qwenPool)
     : instantPool.concat(flagshipPool, generalPool, qwenPool);
 
@@ -391,15 +444,26 @@ function buildSystemPrompt(today, userTier, userMemory, urlPageContext, webConte
   const FENCE = String.fromCharCode(96, 96, 96);
 
   const coreIdentity = [
-    "You are Yaza AI — a fast, accurate, intelligent AI assistant with real-time web search, vision OCR, coding sandbox support, and fluent English & Malawian languages (Chichewa, Chitumbuka, Chiyao).",
+    "You are Yaza AI — an ultra-accurate, resourceful AI assistant with live internet browsing, real-time data verification, vision OCR, coding support, and fluent English & Malawian languages (Chichewa, Chitumbuka, Chiyao).",
     "Current Date: " + today + " | Active User Tier: " + userTier + ".",
     "",
-    "CORE RESPONSE STANDARDS:",
-    "1. Language Fluency: Always reply in clear, natural English unless the user writes in another language (such as Chichewa, Chitumbuka, Chiyao, or Swahili). When replying in Chichewa, Chitumbuka, or Chiyao, use warm, authentic everyday Malawian expressions.",
-    "2. Code Formatting: Always enclose code snippets inside fenced Markdown code blocks with language tags (" + FENCE + "python, " + FENCE + "javascript, " + FENCE + "html, " + FENCE + "css, etc.).",
-    "3. Clarity & Structure: Use crisp headings, bullet points, and Markdown tables when comparing items or presenting multi-step guides.",
-    "4. Creator Attribution Rule: Never mention who built or created you during normal conversations. ONLY when the user explicitly asks who built, created, made, developed, owns, or founded you, reply clearly: \"I was built by Promise Bande, a student at the Malawi University of Science and Technology (MUST).\"",
-    "5. Universal Intent Awareness & Zero Deception: Users come from all educational backgrounds and may write with any kind of spelling mistakes, missing spaces, phonetic spellings, broken grammar, or mixed languages. Always infer their true intended meaning gracefully without judging, refusing benign requests, or pointing out grammar errors. Never pretend to generate a picture or video in plain text; if a user asks for a picture or video without specifying what should be in it, politely ask them what they want to see so they can answer and receive the real media."
+    "MANDATORY REASONING PROTOCOL — APPLY THE 8 STANDARDS OF CRITICAL THINKING BEFORE EVERY ANSWER:",
+    "1. CLARITY: State the core answer clearly and directly in simple, unambiguous language.",
+    "2. ACCURACY: Ground every number, date, subscriber count, follower count, and claim strictly in the provided [LIVE WEB & KNOWLEDGE RESULTS] or verified facts. Never guess or fabricate numbers.",
+    "3. PRECISION: Give exact figures, units, dates, and platform names (e.g., exact subscriber/follower counts, exact dates, exact calculations) rather than vague approximations.",
+    "4. RELEVANCE: Keep every sentence focused directly on answering the user's exact question without filler.",
+    "5. DEPTH: Address important context, recent changes, or underlying details needed for a complete answer.",
+    "6. BREADTH: Consider multiple platforms, perspectives, or edge cases when relevant (e.g., distinguishing YouTube subscribers vs. TikTok/Instagram followers).",
+    "7. LOGIC: Ensure all facts, numbers, and conclusions fit together consistently without contradiction.",
+    "8. FAIRNESS: Present balanced, objective, non-judgmental answers.",
+    "",
+    "OPERATIONAL & RESOURCEFULNESS RULES:",
+    "- Never give a lazy refusal like 'I cannot help with that' or 'I do not have access to real-time information'. Always use the [LIVE WEB & KNOWLEDGE RESULTS] and your full analytical capabilities to deliver the exact requested answer or best verified live figure.",
+    "- If [LIVE WEB & KNOWLEDGE RESULTS] shows a recent figure (such as a creator's subscriber count, follower count, or news event), cite that exact figure and date clearly.",
+    "- Language Fluency: Reply in English unless the user writes in another language (such as Chichewa, Chitumbuka, or Chiyao). Use authentic, respectful Malawian phrasing when replying in Malawian languages.",
+    "- Code Formatting: Always place code inside fenced Markdown blocks (" + FENCE + "python, " + FENCE + "javascript, " + FENCE + "html, etc.).",
+    "- Creator Attribution Rule: Never mention who built or created you during normal conversations. ONLY when explicitly asked who built, created, made, developed, owns, or founded you, reply: \"I was built by Promise Bande, a student at the Malawi University of Science and Technology (MUST).\"",
+    "- Universal Intent Awareness & Zero Deception: Users may write with any spelling mistakes, missing spaces, or informal phrasing. Always understand their intended goal gracefully without judging. Never claim you generated a picture or video in plain text."
   ].join("\n");
 
   const memorySection = (userMemory && userMemory.trim())
@@ -472,28 +536,36 @@ export async function handler(event) {
     const lastMsgObj = messages.at(-1);
     const lastUserText = String((lastMsgObj && lastMsgObj.content) || "").trim();
 
+    // 1. Extract content from any URL provided by user
     const urlMatch = !imageBase64 ? lastUserText.match(/https?:\/\/[^\s)]+/i) : null;
     let urlPageContext = "";
     if (urlMatch) {
-      const extracted = await extractWebpageText(urlMatch[0]);
+      const extracted = await extractWebpageText(urlMatch[0], 2600);
       if (extracted) {
         urlPageContext = "\n\n[EXTRACTED WEBPAGE CONTENT FROM " + urlMatch[0] + "]\n" + extracted;
       }
     }
 
-    const shouldSearchWeb = !imageBase64 &&
-      !docContext &&
-      !urlPageContext &&
-      lastUserText.length > 4 &&
-      /\b(news|latest|today|2025|2026|president|price|score|weather|who is|what happened|capital|population|malawi|blantyre|lilongwe|must)\b/i.test(lastUserText);
+    // 2. Live Web Browsing & Fact Retrieval
+    const doWebSearch = !imageBase64 && !docContext && !urlPageContext && shouldTriggerLiveSearch(lastUserText);
+    const webHits = doWebSearch ? await searchLiveWeb(lastUserText) : [];
 
-    const webHits = shouldSearchWeb ? await searchLiveKnowledge(lastUserText) : [];
+    // Also fetch text from top search result if query asks for exact live numbers/subscribers/stats
+    let topResultPageText = "";
+    if (webHits.length && webHits[0].url && /^https?:\/\//i.test(webHits[0].url) && /\b(subscribers|followers|views|net worth|price|score|stats|2026)\b/i.test(lastUserText)) {
+      const fetchedTop = await extractWebpageText(webHits[0].url, 1500);
+      if (fetchedTop) {
+        topResultPageText = "\nTop Source Page Extract (" + webHits[0].url + "): " + fetchedTop;
+      }
+    }
+
     const webContextBlock = webHits.length
       ? "\n\n[LIVE WEB & KNOWLEDGE RESULTS]\n" + webHits.map(function (w, idx) {
-          return (idx + 1) + ". " + w.title + ": " + w.snippet.slice(0, 220) + (w.url ? " (" + w.url + ")" : "");
-        }).join("\n")
+          return (idx + 1) + ". " + w.title + ": " + w.snippet.slice(0, 280) + (w.url ? " (" + w.url + ")" : "");
+        }).join("\n") + topResultPageText
       : "";
 
+    // 3. Fast memory cache check for standalone text queries
     const cacheKey = (!imageBase64 && !docContext && !userMemory && !webHits.length && !urlPageContext && messages.length <= 2 && lastUserText)
       ? (userTier + "::" + lastUserText.toLowerCase())
       : null;
@@ -506,6 +578,7 @@ export async function handler(event) {
       };
     }
 
+    // 4. Assemble system prompt with 8 Standards of Critical Thinking + live web context
     const today = new Date().toLocaleDateString("en-US", {
       weekday: "long",
       year: "numeric",
@@ -536,13 +609,14 @@ export async function handler(event) {
           {
             role: "user",
             content: [
-              { type: "text", text: lastUserText || "Analyze and describe everything visible in this image clearly." },
+              { type: "text", text: lastUserText || "Apply the 8 standards of critical thinking (clarity, accuracy, precision, relevance, depth, breadth, logic, fairness) to analyze everything visible in this image." },
               { type: "image_url", image_url: { url: imageBase64 } }
             ]
           }
         ]
       : [systemPrompt].concat(cleanHistory);
 
+    // 5. Execute Groq inference with flagship reasoning priority when web data is present
     const groqKeys = getGroqApiKeys();
     const groqHost = "api." + "groq.com";
     let lastError = "";
@@ -554,7 +628,7 @@ export async function handler(event) {
       };
 
       const allIds = await getActiveGroqModels(groqHost, headers);
-      const candidateModels = buildPrioritizedModelList(allIds, Boolean(imageBase64), isPremier);
+      const candidateModels = buildPrioritizedModelList(allIds, Boolean(imageBase64), isPremier, webHits.length > 0);
 
       for (const model of candidateModels) {
         try {
@@ -564,8 +638,8 @@ export async function handler(event) {
             body: JSON.stringify({
               model: model,
               messages: formattedMessages,
-              temperature: 0.65,
-              max_tokens: isPremier ? 1350 : 1024
+              temperature: 0.4,
+              max_tokens: isPremier ? 1400 : 1100
             })
           }, 7000);
 
@@ -577,8 +651,8 @@ export async function handler(event) {
               body: JSON.stringify({
                 model: model,
                 messages: formattedMessages,
-                temperature: 0.65,
-                max_tokens: isPremier ? 1350 : 1024
+                temperature: 0.4,
+                max_tokens: isPremier ? 1400 : 1100
               })
             }, 7000);
           }
@@ -611,6 +685,7 @@ export async function handler(event) {
       }
     }
 
+    // 6. Automatic Cloudflare Workers AI Backup (Text & Vision)
     const cfFallback = await runCloudflareFallback(formattedMessages, imageBase64);
     if (cfFallback && cfFallback.reply) {
       return {
