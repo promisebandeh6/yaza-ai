@@ -82,6 +82,7 @@
   const camModal = document.getElementById("camModal");
   const camVideo = document.getElementById("camVideo");
   const snapBtn = document.getElementById("snapBtn");
+  const recVidBtn = document.getElementById("recVidBtn");
   const closeCamBtn = document.getElementById("closeCamBtn");
   const micBtn = document.getElementById("micBtn");
   const previewPane = document.getElementById("previewPane");
@@ -95,7 +96,10 @@
   let menuTargetId = null;
   let attachedFile = null;
   let attachedImageBase64 = null;
+  let attachedVideoUrl = null;
   let camStream = null;
+  let mediaRecorder = null;
+  let recordedChunks = [];
   let billingCycle = "monthly";
   let selectedPlan = "Pro";
 
@@ -686,7 +690,7 @@
     });
   }
 
-  function appendBubble(text, sender, scroll, userImg, msgKey) {
+  function appendBubble(text, sender, scroll, userImg, msgKey, userVid) {
     if (scroll === undefined) scroll = true;
     const row = document.createElement("div");
     row.className = "msg-row " + sender;
@@ -701,6 +705,25 @@
         img.src = userImg;
         img.className = "user-upload";
         b.appendChild(img);
+      }
+      if (userVid) {
+        const vid = document.createElement("video");
+        vid.src = userVid;
+        vid.controls = true;
+        vid.playsInline = true;
+        vid.style.maxWidth = "100%";
+        vid.style.width = "320px";
+        vid.style.borderRadius = "10px";
+        vid.style.marginTop = "8px";
+        vid.style.display = "block";
+        b.appendChild(vid);
+
+        const dlVid = document.createElement("a");
+        dlVid.href = userVid;
+        dlVid.download = "Yaza_Video_" + Date.now() + ".webm";
+        dlVid.className = "img-dl-btn";
+        dlVid.textContent = "⬇ Download Video";
+        b.appendChild(dlVid);
       }
     }
     row.appendChild(b);
@@ -751,7 +774,7 @@
     if (!s || !s.messages.length) {
       const hero = document.createElement("div");
       hero.className = "welcome-hero";
-      hero.innerHTML = "<h1>Welcome to Yaza AI</h1><p>Ask anything, generate real AI pictures, analyze photos and documents, or chat in English, Chichewa, Chitumbuka, and Chiyao.</p>";
+      hero.innerHTML = "<h1>Welcome to Yaza AI</h1><p>Ask anything, generate real AI pictures, record videos & photos, analyze documents, or chat in English, Chichewa, Chitumbuka, and Chiyao.</p>";
       chatBox.appendChild(hero);
       return;
     }
@@ -766,10 +789,58 @@
     scrollChatToBottom();
   }
 
+  function shrinkImageForVision(dataUrl) {
+    return new Promise(function (resolve) {
+      const img = new Image();
+      img.onload = function () {
+        const maxSide = 1024;
+        let w = img.width;
+        let h = img.height;
+        if (w > maxSide || h > maxSide) {
+          if (w > h) { h = Math.round(h * maxSide / w); w = maxSide; }
+          else { w = Math.round(w * maxSide / h); h = maxSide; }
+        }
+        const c = document.createElement("canvas");
+        c.width = w;
+        c.height = h;
+        c.getContext("2d").drawImage(img, 0, 0, w, h);
+        resolve(c.toDataURL("image/jpeg", 0.82));
+      };
+      img.onerror = function () { resolve(dataUrl); };
+      img.src = dataUrl;
+    });
+  }
+
+  function extractVideoFrame(videoSrc) {
+    return new Promise(function (resolve) {
+      const v = document.createElement("video");
+      v.muted = true;
+      v.playsInline = true;
+      v.src = videoSrc;
+      v.onloadeddata = function () {
+        v.currentTime = Math.min(0.5, (v.duration || 1) / 2);
+      };
+      v.onseeked = function () {
+        const c = document.createElement("canvas");
+        c.width = Math.min(v.videoWidth || 640, 1024);
+        c.height = Math.min(v.videoHeight || 480, 1024);
+        c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+        resolve(c.toDataURL("image/jpeg", 0.82));
+      };
+      v.onerror = function () { resolve(null); };
+    });
+  }
+
   function stopCameraStream() {
+    if (mediaRecorder && mediaRecorder.state === "recording") {
+      try { mediaRecorder.stop(); } catch (e) {}
+    }
     if (camStream) {
       camStream.getTracks().forEach(function (tr) { tr.stop(); });
       camStream = null;
+    }
+    if (recVidBtn) {
+      recVidBtn.textContent = "🎥 Record Video";
     }
     camModal.classList.remove("open");
   }
@@ -777,11 +848,20 @@
   camBtn.onclick = async function () {
     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
       try {
-        camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+        camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: true });
+        camVideo.muted = true;
         camVideo.srcObject = camStream;
         camModal.classList.add("open");
         return;
-      } catch (e) {}
+      } catch (e) {
+        try {
+          camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" }, audio: false });
+          camVideo.muted = true;
+          camVideo.srcObject = camStream;
+          camModal.classList.add("open");
+          return;
+        } catch (err) {}
+      }
     }
     camInput.click();
   };
@@ -790,21 +870,56 @@
 
   snapBtn.onclick = function () {
     const c = document.createElement("canvas");
-    c.width = camVideo.videoWidth || 1280;
-    c.height = camVideo.videoHeight || 720;
+    c.width = Math.min(camVideo.videoWidth || 1024, 1024);
+    c.height = Math.min(camVideo.videoHeight || 720, 1024);
     c.getContext("2d").drawImage(camVideo, 0, 0, c.width, c.height);
     stopCameraStream();
-    attachedImageBase64 = c.toDataURL("image/jpeg", 0.9);
+    attachedImageBase64 = c.toDataURL("image/jpeg", 0.85);
+    attachedVideoUrl = null;
     fileBadge.style.display = "block";
     fileBadge.textContent = "📷 Ready: Captured Photo";
   };
+
+  if (recVidBtn) {
+    recVidBtn.onclick = function () {
+      if (!camStream) return;
+      if (mediaRecorder && mediaRecorder.state === "recording") {
+        mediaRecorder.stop();
+        return;
+      }
+      recordedChunks = [];
+      try {
+        mediaRecorder = new MediaRecorder(camStream);
+      } catch (e) {
+        fileBadge.style.display = "block";
+        fileBadge.textContent = "⚠️ Video recording not supported on this browser.";
+        return;
+      }
+      mediaRecorder.ondataavailable = function (ev) {
+        if (ev.data && ev.data.size > 0) recordedChunks.push(ev.data);
+      };
+      mediaRecorder.onstop = async function () {
+        const blob = new Blob(recordedChunks, { type: "video/webm" });
+        const vidUrl = URL.createObjectURL(blob);
+        const frameImg = await extractVideoFrame(vidUrl);
+        stopCameraStream();
+        attachedVideoUrl = vidUrl;
+        attachedImageBase64 = frameImg;
+        fileBadge.style.display = "block";
+        fileBadge.textContent = "🎥 Ready: Recorded Video (" + Math.max(1, Math.round(blob.size / 1024)) + " KB)";
+      };
+      mediaRecorder.start();
+      recVidBtn.textContent = "⏹ Stop Recording";
+    };
+  }
 
   camInput.onchange = function (e) {
     const file = e.target.files && e.target.files.item(0);
     if (!file) return;
     const r = new FileReader();
-    r.onload = function () {
-      attachedImageBase64 = r.result;
+    r.onload = async function () {
+      attachedImageBase64 = await shrinkImageForVision(r.result);
+      attachedVideoUrl = null;
       fileBadge.style.display = "block";
       fileBadge.textContent = "📷 Ready: " + file.name;
     };
@@ -819,11 +934,18 @@
     fileBadge.textContent = "📎 Reading " + file.name + "...";
     if (file.type && file.type.startsWith("image/")) {
       const r = new FileReader();
-      r.onload = function () {
-        attachedImageBase64 = r.result;
+      r.onload = async function () {
+        attachedImageBase64 = await shrinkImageForVision(r.result);
+        attachedVideoUrl = null;
         fileBadge.textContent = "📎 Ready: " + file.name;
       };
       r.readAsDataURL(file);
+    } else if (file.type && file.type.startsWith("video/")) {
+      const vidUrl = URL.createObjectURL(file);
+      const frameImg = await extractVideoFrame(vidUrl);
+      attachedVideoUrl = vidUrl;
+      attachedImageBase64 = frameImg;
+      fileBadge.textContent = "🎥 Ready: " + file.name;
     } else {
       try {
         attachedFile = { name: file.name, content: await file.text() };
@@ -875,15 +997,15 @@
     }
 
     const text = userInput.value.trim();
-    if (!text && !attachedFile && !attachedImageBase64) return;
+    if (!text && !attachedFile && !attachedImageBase64 && !attachedVideoUrl) return;
 
     const s = getCurrentSession();
     if (!s.messages.length) {
       chatBox.innerHTML = "";
-      s.title = (text || (attachedFile ? attachedFile.name : "Photo")).slice(0, 28);
+      s.title = (text || (attachedVideoUrl ? "Video" : (attachedFile ? attachedFile.name : "Photo"))).slice(0, 28);
     }
 
-    const imgPrompt = (!attachedImageBase64 && !attachedFile) ? extractImagePrompt(text) : null;
+    const imgPrompt = (!attachedImageBase64 && !attachedFile && !attachedVideoUrl) ? extractImagePrompt(text) : null;
     if (imgPrompt) {
       if (!isUnlimitedUser()) incrementUsedCount();
       appendBubble(text, "user");
@@ -930,13 +1052,17 @@
       attachedFile = null;
     }
     const imgSend = attachedImageBase64;
+    const vidSend = attachedVideoUrl;
     attachedImageBase64 = null;
+    attachedVideoUrl = null;
     fileBadge.style.display = "none";
     fileInput.value = "";
 
     if (!isUnlimitedUser()) incrementUsedCount();
-    appendBubble(displayMsg || "📷 Uploaded photo", "user", true, imgSend);
-    s.messages.push({ role: "user", content: displayMsg || "Analyze this image clearly." });
+    const userLabelText = displayMsg || (vidSend ? "🎥 Recorded video" : "📷 Uploaded photo");
+    appendBubble(userLabelText, "user", true, vidSend ? null : imgSend, null, vidSend);
+    const aiPromptText = displayMsg || (vidSend ? "Describe what is happening in this video frame clearly." : "Analyze this image clearly.");
+    s.messages.push({ role: "user", content: aiPromptText });
     saveSessions();
     userInput.value = "";
     sendBtn.disabled = true;
