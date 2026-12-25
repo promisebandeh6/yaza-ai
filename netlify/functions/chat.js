@@ -49,7 +49,7 @@ async function fetchUrlContent(targetUrl, ua) {
       .replace(/<[^>]+>/g, " ")
       .replace(/\s+/g, " ")
       .trim()
-      .slice(0, 3500);
+      .slice(0, 2200);
   } catch (e) {
     return "";
   }
@@ -60,7 +60,7 @@ async function searchLiveWeb(query) {
   const ua = { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36" };
   try {
     const wikiHost = "en.wikipedia." + "org";
-    const wUrl = "https://" + wikiHost + "/w/api.php?action=query&list=search&srsearch=" + encodeURIComponent(query) + "&srlimit=3&format=json&origin=*";
+    const wUrl = "https://" + wikiHost + "/w/api.php?action=query&list=search&srsearch=" + encodeURIComponent(query) + "&srlimit=2&format=json&origin=*";
     const wRes = await fetchFast(wUrl, { headers: ua }, 2200);
     if (wRes.ok) {
       const wData = await wRes.json();
@@ -75,7 +75,7 @@ async function searchLiveWeb(query) {
       });
     }
   } catch (e) {}
-  return results.slice(0, 4);
+  return results.slice(0, 3);
 }
 
 async function createStripeSession(plan, cycle, email, origin) {
@@ -117,12 +117,12 @@ async function createStripeSession(plan, cycle, email, origin) {
 }
 
 function selectRelevantChunks(fullDoc, userQuery, maxChars) {
-  maxChars = maxChars || 4500;
+  maxChars = maxChars || 2800;
   if (!fullDoc) return "";
   if (fullDoc.length <= maxChars) return fullDoc;
 
   const chunks = new Array();
-  const chunkSize = 1100;
+  const chunkSize = 900;
   for (let i = 0; i < fullDoc.length; i += chunkSize) {
     chunks.push({ index: i, text: fullDoc.slice(i, i + chunkSize) });
   }
@@ -143,7 +143,7 @@ function selectRelevantChunks(fullDoc, userQuery, maxChars) {
   });
 
   scored.sort(function (a, b) { return b.score - a.score; });
-  const picked = scored.slice(0, 4).sort(function (a, b) { return a.index - b.index; });
+  const picked = scored.slice(0, 3).sort(function (a, b) { return a.index - b.index; });
   return picked.map(function (p) { return p.text; }).join("\n...\n").slice(0, maxChars);
 }
 
@@ -203,7 +203,7 @@ export async function handler(event) {
       return {
         statusCode: 200,
         headers: corsHeaders,
-        body: JSON.stringify({ reply: "GROQ_API_KEY is missing in Netlify Environment Variables. Add it in Netlify Site Configuration and trigger a deploy." })
+        body: JSON.stringify({ reply: "GROQ_API_KEY is missing in Netlify Environment Variables." })
       };
     }
 
@@ -211,6 +211,8 @@ export async function handler(event) {
     const imageBase64 = bodyData.imageBase64 || null;
     const docContext = bodyData.docContext || null;
     const userMemory = bodyData.userMemory || "";
+    const userTier = String(bodyData.userTier || "Free");
+    const isPremier = /Premier/i.test(userTier);
 
     const lastMsgObj = messages.at(-1);
     const lastUserText = String((lastMsgObj && lastMsgObj.content) || "").trim();
@@ -221,15 +223,15 @@ export async function handler(event) {
     if (urlMatch) {
       const pageText = await fetchUrlContent(urlMatch.at(0), ua);
       if (pageText) {
-        urlPageContext = "\n\n[EXTRACTED WEBPAGE CONTENT FROM " + urlMatch.at(0) + "]\n" + pageText;
+        urlPageContext = "\n\n[WEBPAGE CONTENT]\n" + pageText;
       }
     }
 
     const needsSearch = !imageBase64 && !docContext && !urlPageContext && /\b(news|latest|today|2025|2026|president|price|score|weather|who is|what happened)\b/i.test(lastUserText);
     const webHits = needsSearch ? await searchLiveWeb(lastUserText) : new Array();
     const webContextBlock = webHits.length
-      ? "\n\n[LIVE WEB RESULTS]\n" + webHits.map(function (w, idx) {
-          return (idx + 1) + ". " + w.title + ": " + w.snippet + (w.url ? " (" + w.url + ")" : "");
+      ? "\n\n[WEB RESULTS]\n" + webHits.map(function (w, idx) {
+          return (idx + 1) + ". " + w.title + ": " + w.snippet.slice(0, 220) + (w.url ? " (" + w.url + ")" : "");
         }).join("\n")
       : "";
 
@@ -254,37 +256,29 @@ export async function handler(event) {
 
     const FENCE = String.fromCharCode(96, 96, 96);
 
-    const strictCreatorRule = new Array(
-      "MANDATORY IDENTITY & LANGUAGE RULE:",
-      "- Always respond in clear English unless the user writes in another language (such as Chichewa, Chitumbuka, Chiyao, or Swahili).",
-      "- When the user writes in Chichewa, Chitumbuka, or Chiyao, reply in warm, natural, everyday Malawian phrasing.",
-      "- Never mention who built or created you during normal conversations.",
-      "- ONLY when the user asks who built, created, made, developed, owns, or founded you, reply clearly: \"I was built by Promise Bande, a student at the Malawi University of Science and Technology (MUST).\""
-    ).join("\n");
-
-    const defaultPrompt = new Array(
-      "You are Yaza AI — an intelligent AI assistant with real-time web search, vision OCR, coding support, and fluent English & Malawian languages (Chichewa, Chitumbuka, Chiyao). Today's date: " + today + ".",
-      "RULES:",
-      "1. Always put code inside fenced code blocks (" + FENCE + "python, " + FENCE + "javascript, " + FENCE + "html, etc.).",
-      "2. When an image is attached, examine every detail and answer clearly.",
-      "3. When a document is attached, answer the user's question directly from its content."
+    const systemText = new Array(
+      "You are Yaza AI — a helpful AI assistant with real-time web search, vision OCR, coding support, and fluent English & Malawian languages (Chichewa, Chitumbuka, Chiyao). Today: " + today + ".",
+      "- Reply in English unless the user writes in another language (such as Chichewa, Chitumbuka, or Chiyao).",
+      "- Put code inside fenced blocks (" + FENCE + "python, " + FENCE + "javascript, " + FENCE + "html, etc.).",
+      "- ONLY when asked who built, created, made, or owns you, reply: \"I was built by Promise Bande, a student at the Malawi University of Science and Technology (MUST).\""
     ).join("\n");
 
     const memoryBlock = (userMemory && userMemory.trim())
-      ? "\n\n[USER PERSONAL MEMORY]\n" + userMemory.trim().slice(0, 1200)
+      ? "\n[MEMORY]\n" + userMemory.trim().slice(0, isPremier ? 1200 : 600)
       : "";
 
     const relevantDoc = (docContext && docContext.content)
-      ? "\n\n[ATTACHED FILE: " + docContext.name + "]\n" + selectRelevantChunks(docContext.content, lastUserText, 4500)
+      ? "\n[FILE: " + docContext.name + "]\n" + selectRelevantChunks(docContext.content, lastUserText, isPremier ? 4200 : 2600)
       : "";
 
     const systemPrompt = {
       role: "system",
-      content: defaultPrompt + "\n\n" + strictCreatorRule + memoryBlock + urlPageContext + webContextBlock + relevantDoc
+      content: systemText + memoryBlock + urlPageContext + webContextBlock + relevantDoc
     };
 
-    const cleanHistory = messages.slice(-6).map(function (m, idx, arr) {
-      const limit = idx === arr.length - 1 ? 2500 : 800;
+    const historyDepth = isPremier ? 6 : 4;
+    const cleanHistory = messages.slice(-historyDepth).map(function (m, idx, arr) {
+      const limit = idx === arr.length - 1 ? 1800 : 450;
       return {
         role: m.role === "assistant" ? "assistant" : "user",
         content: String(m.content || "").slice(0, limit)
@@ -317,13 +311,13 @@ export async function handler(event) {
         continue;
       }
 
+      const fastPool = allIds.filter(function (id) { return /llama-3\.1-8b-instant/i.test(id); });
+      const flagshipPool = allIds.filter(function (id) { return /llama-3\.3-70b|llama-4/i.test(id) && !/guard/i.test(id); });
+      const backupPool = allIds.filter(function (id) { return /compound|llama/i.test(id) && !/whisper|guard|tts|embed|vision|orpheus|safeguard|allam|qwen/i.test(id); });
+
       const models = imageBase64
         ? allIds.filter(function (id) { return /llama-4|vision/i.test(id) && !/guard/i.test(id); }).slice(0, 2)
-        : Array.from(new Set(new Array().concat(
-            allIds.filter(function (id) { return /llama-3\.1-8b/i.test(id); }),
-            allIds.filter(function (id) { return /llama-3\.3-70b/i.test(id); }),
-            allIds.filter(function (id) { return /compound|qwen|gemma|llama/i.test(id) && !/whisper|guard|tts|embed|vision|orpheus|safeguard|allam/i.test(id); })
-          ))).slice(0, 3);
+        : Array.from(new Set(isPremier ? flagshipPool.concat(fastPool, backupPool) : fastPool.concat(flagshipPool, backupPool))).slice(0, 4);
 
       for (const model of models) {
         const response = await fetchFast("https://" + host + "/openai/v1/chat/completions", {
@@ -333,7 +327,7 @@ export async function handler(event) {
             model: model,
             messages: formattedMessages,
             temperature: 0.65,
-            max_tokens: 1400
+            max_tokens: isPremier ? 1400 : 1024
           })
         }, 6500);
 
@@ -357,7 +351,7 @@ export async function handler(event) {
         }
 
         lastError = (data.error && data.error.message) || "";
-        if (response.status === 429) break;
+        if (response.status === 429 || response.status === 413) continue;
       }
     }
 
