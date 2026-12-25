@@ -91,46 +91,27 @@ async function askCloudflareFallback(formattedMessages, imageBase64) {
         ? (lastUser.content.find(function (c) { return c.type === "text"; })?.text || "Describe what you see in this photo clearly.")
         : "Describe what you see in this photo clearly.";
 
-      const vUrl1 = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/meta/llama-3.2-11b-vision-instruct";
-      const vRes1 = await fetchFast(vUrl1, {
+      const b64Clean = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
+      const imgBytes = Array.from(Buffer.from(b64Clean, "base64"));
+
+      const vUrl = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/llava-hf/llava-1.5-7b-hf";
+      const vRes = await fetchFast(vUrl, {
         method: "POST",
         headers: {
           "Authorization": "Bearer " + apiToken,
           "Content-Type": "application/json"
         },
         body: JSON.stringify({
-          messages: [
-            {
-              role: "user",
-              content: [
-                { type: "text", text: promptText },
-                { type: "image_url", image_url: { url: imageBase64 } }
-              ]
-            }
-          ]
+          image: imgBytes,
+          prompt: promptText,
+          max_tokens: 512
         })
-      }, 8500);
-      if (vRes1.ok) {
-        const j1 = await vRes1.json();
-        const r1 = j1 && j1.result && (j1.result.response || j1.result.description);
-        if (r1) return String(r1).trim();
-      }
+      }, 9000);
 
-      const b64Clean = String(imageBase64).replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, "");
-      const imgBytes = Array.from(Buffer.from(b64Clean, "base64"));
-      const vUrl2 = "https://" + cfHost + "/client/v4/accounts/" + accountId + "/ai/run/@cf/llava-hf/llava-1.5-7b-hf";
-      const vRes2 = await fetchFast(vUrl2, {
-        method: "POST",
-        headers: {
-          "Authorization": "Bearer " + apiToken,
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({ image: imgBytes, prompt: promptText, max_tokens: 512 })
-      }, 8500);
-      if (vRes2.ok) {
-        const j2 = await vRes2.json();
-        const r2 = j2 && j2.result && (j2.result.description || j2.result.response);
-        if (r2) return String(r2).trim();
+      if (vRes.ok) {
+        const j = await vRes.json();
+        const r = j && j.result && (j.result.description || j.result.response);
+        if (r) return String(r).trim();
       }
       return null;
     }
@@ -245,9 +226,7 @@ async function getActiveGroqModels(host, headers) {
   } catch (e) {}
   return new Array(
     "llama-3.1-8b-instant",
-    "llama-3.3-70b-versatile",
-    "meta-llama/llama-4-scout-17b-16e-instruct",
-    "meta-llama/llama-4-maverick-17b-128e-instruct"
+    "llama-3.3-70b-versatile"
   );
 }
 
@@ -387,13 +366,10 @@ export async function handler(event) {
       const fastPool = allIds.filter(function (id) { return /llama-3\.1-8b-instant/i.test(id); });
       const flagshipPool = allIds.filter(function (id) { return /llama-3\.3-70b|llama-4/i.test(id) && !/guard/i.test(id); });
       const backupPool = allIds.filter(function (id) { return !/whisper|guard|tts|embed|vision|orpheus|safeguard|allam/i.test(id); });
-      const visionPool = Array.from(new Set(new Array(
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "meta-llama/llama-4-maverick-17b-128e-instruct"
-      ).concat(allIds.filter(function (id) { return /llama-4|vision/i.test(id) && !/guard/i.test(id); }))));
+      const visionPool = allIds.filter(function (id) { return /vision|llama-4/i.test(id) && !/guard/i.test(id); });
 
       const models = imageBase64
-        ? visionPool.slice(0, 3)
+        ? visionPool.slice(0, 2)
         : Array.from(new Set(isPremier ? flagshipPool.concat(fastPool, backupPool) : fastPool.concat(flagshipPool, backupPool))).slice(0, 4);
 
       for (const model of models) {
@@ -407,7 +383,7 @@ export async function handler(event) {
               temperature: 0.65,
               max_tokens: 950
             })
-          }, 8000);
+          }, 7000);
 
           const data = await response.json();
           if (response.ok) {
