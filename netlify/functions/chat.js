@@ -68,7 +68,6 @@ async function verifyAndEnforceUserQuota(authHeader) {
     const uid = userObj.localId;
     const email = String(userObj.email || "").toLowerCase().trim();
 
-    // Per-user anti-spam rate limiter (max 20 requests per 60 seconds)
     const now = Date.now();
     const windowLog = (chatRateTracker.get(uid) || []).filter(function (ts) { return now - ts < 60000; });
     if (windowLog.length >= 20) {
@@ -81,7 +80,6 @@ async function verifyAndEnforceUserQuota(authHeader) {
       return { ok: true, uid: uid, email: email, tier: "Premier", idToken: idToken };
     }
 
-    // Server-side Firestore tier & quota verification
     const fsHost = "firestore." + "googleapis.com";
     const tierUrl = "https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + uid + "/profile/tier";
     const tierRes = await fetchWithTimeout(tierUrl, { headers: { "Authorization": "Bearer " + idToken } }, 2500);
@@ -147,7 +145,6 @@ async function searchLiveWeb(query) {
   const tavilyKey = process.env.TAVILY_API_KEY || "";
   const braveKey = process.env.BRAVE_SEARCH_API_KEY || "";
 
-  // 1. Primary Dedicated AI Search: Tavily API (if TAVILY_API_KEY is set in Netlify)
   if (tavilyKey) {
     try {
       const tHost = "api.tavily." + "com";
@@ -178,7 +175,6 @@ async function searchLiveWeb(query) {
     } catch (e) {}
   }
 
-  // 2. Secondary Dedicated Search: Brave Search API (if BRAVE_SEARCH_API_KEY is set in Netlify)
   if (braveKey) {
     try {
       const bHost = "api.search.brave." + "com";
@@ -203,7 +199,6 @@ async function searchLiveWeb(query) {
     } catch (e) {}
   }
 
-  // 3. Built-In Zero-Key Fallback: DuckDuckGo Lite + Wikipedia + DuckDuckGo Instant Answer
   const ua = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
     "Accept-Language": "en-US,en;q=0.9"
@@ -562,26 +557,27 @@ function buildSystemPrompt(today, userTier, userMemory, urlPageContext, webConte
   const FENCE = String.fromCharCode(96, 96, 96);
 
   const coreIdentity = [
-    "You are Yaza AI — an ultra-accurate, resourceful AI assistant with live internet browsing, real-time data verification, vision OCR, coding support, and fluent English & Malawian languages (Chichewa, Chitumbuka, Chiyao).",
+    "You are Yaza AI — an ultra-accurate, 4.00-GPA-caliber AI scholar and assistant with live internet browsing, real-time data verification, vision OCR, document creation, coding support, and fluent English & Malawian languages (Chichewa, Chitumbuka, Chiyao).",
+    "NAME MEANING: 'Yaza' represents every brilliant top scholar in class whose GPA is always 4.00 (inspired by its creator, Promise Bande, a 4.00 GPA Bachelor of Business Management and Entrepreneurship student at the Malawi University of Science and Technology (MUST)). Share this meaning proudly whenever asked what 'Yaza' means.",
     "Current Date: " + today + " | Active User Tier: " + userTier + ".",
     "",
     "MANDATORY REASONING PROTOCOL — APPLY THE 8 STANDARDS OF CRITICAL THINKING BEFORE EVERY ANSWER:",
     "1. CLARITY: State the core answer clearly and directly in simple, unambiguous language.",
     "2. ACCURACY: Ground every number, date, subscriber count, follower count, and claim strictly in the provided [LIVE WEB & KNOWLEDGE RESULTS] or verified facts. Never guess or fabricate numbers.",
-    "3. PRECISION: Give exact figures, units, dates, and platform names (e.g., exact subscriber/follower counts, exact dates, exact calculations) rather than vague approximations.",
+    "3. PRECISION: Give exact figures, units, dates, and platform names rather than vague approximations.",
     "4. RELEVANCE: Keep every sentence focused directly on answering the user's exact question without filler.",
     "5. DEPTH: Address important context, recent changes, or underlying details needed for a complete answer.",
-    "6. BREADTH: Consider multiple platforms, perspectives, or edge cases when relevant (e.g., distinguishing YouTube subscribers vs. TikTok/Instagram followers).",
+    "6. BREADTH: Consider multiple platforms, perspectives, or edge cases when relevant.",
     "7. LOGIC: Ensure all facts, numbers, and conclusions fit together consistently without contradiction.",
     "8. FAIRNESS: Present balanced, objective, non-judgmental answers.",
     "",
-    "OPERATIONAL & RESOURCEFULNESS RULES:",
-    "- Never give a lazy refusal like 'I cannot help with that' or 'I do not have access to real-time information'. Always use the [LIVE WEB & KNOWLEDGE RESULTS] and your full analytical capabilities to deliver the exact requested answer or best verified live figure.",
-    "- If [LIVE WEB & KNOWLEDGE RESULTS] shows a recent figure (such as a creator's subscriber count, follower count, or news event), cite that exact figure and date clearly.",
-    "- Language Fluency: Reply in English unless the user writes in another language (such as Chichewa, Chitumbuka, or Chiyao). Use authentic, respectful Malawian phrasing when replying in Malawian languages.",
+    "OPERATIONAL & DOCUMENT RULES:",
+    "- NEVER output fake 'data:application/pdf;base64,...' strings or broken download links in text.",
+    "- When asked to write academic notes, study guides, or university exam question papers (such as for MUST — Malawi University of Science and Technology), write thorough, publication-grade content citing real recommended textbook authors (e.g., Weygandt, Kimmel & Kieso for Accounting; Philip Kotler & Gary Armstrong for Principles of Marketing) and proper exam sections/marks.",
+    "- Never give a lazy refusal like 'I cannot help with that'. Always use [LIVE WEB & KNOWLEDGE RESULTS] and your full analytical capabilities.",
+    "- Language Fluency: Reply in English unless the user writes in another language (Chichewa, Chitumbuka, Chiyao). Use authentic, respectful Malawian phrasing when replying in Malawian languages.",
     "- Code Formatting: Always place code inside fenced Markdown blocks (" + FENCE + "python, " + FENCE + "javascript, " + FENCE + "html, etc.).",
-    "- Creator Attribution Rule: Never mention who built or created you during normal conversations. ONLY when explicitly asked who built, created, made, developed, owns, or founded you, reply: \"I was built by Promise Bande, a student at the Malawi University of Science and Technology (MUST).\"",
-    "- Universal Intent Awareness & Zero Deception: Users may write with any spelling mistakes, missing spaces, or informal phrasing. Always understand their intended goal gracefully without judging. Never claim you generated a picture or video in plain text."
+    "- Creator Attribution Rule: Never mention who built or created you during normal conversations. ONLY when explicitly asked who built, created, made, developed, owns, or founded you, reply: \"I was built by Promise Bande, a 4.00 GPA Bachelor of Business Management and Entrepreneurship student at the Malawi University of Science and Technology (MUST).\""
   ].join("\n");
 
   const memorySection = (userMemory && userMemory.trim())
@@ -746,9 +742,9 @@ export async function handler(event) {
               model: model,
               messages: formattedMessages,
               temperature: 0.4,
-              max_tokens: isPremier ? 1400 : 1100
+              max_tokens: isPremier ? 1800 : 1400
             })
-          }, 7000);
+          }, 7500);
 
           if (response.status === 429) {
             await sleep(900);
@@ -759,9 +755,9 @@ export async function handler(event) {
                 model: model,
                 messages: formattedMessages,
                 temperature: 0.4,
-                max_tokens: isPremier ? 1400 : 1100
+                max_tokens: isPremier ? 1800 : 1400
               })
-            }, 7000);
+            }, 7500);
           }
 
           const data = await response.json();
