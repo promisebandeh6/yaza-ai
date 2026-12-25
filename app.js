@@ -100,6 +100,8 @@
   let camStream = null;
   let mediaRecorder = null;
   let recordedChunks = [];
+  let lastSessionImageBase64 = null;
+  let lastSessionVideoUrl = null;
   let billingCycle = "monthly";
   let selectedPlan = "Pro";
 
@@ -138,13 +140,12 @@
       currentPlanBadge.style.display = "none";
       return;
     }
-    currentPlanBadge.style.display = "inline-block";
     if (/^Pro|^Premier/i.test(userPlan)) {
+      currentPlanBadge.style.display = "inline-block";
       currentPlanBadge.textContent = "⚡ Yaza " + userPlan;
       return;
     }
-    const left = Math.max(0, USER_REQUEST_LIMIT - getUsedCount());
-    currentPlanBadge.textContent = left + " / " + USER_REQUEST_LIMIT + " Left";
+    currentPlanBadge.style.display = "none";
   }
 
   async function getValidIdToken() {
@@ -774,7 +775,7 @@
     if (!s || !s.messages.length) {
       const hero = document.createElement("div");
       hero.className = "welcome-hero";
-      hero.innerHTML = "<h1>Welcome to Yaza AI</h1><p>Ask anything, generate real AI pictures, record videos & photos, analyze documents, or chat in English, Chichewa, Chitumbuka, and Chiyao.</p>";
+      hero.innerHTML = "<h1>Welcome to Yaza AI</h1><p>Ask anything, generate & edit AI pictures, record & enhance videos, analyze documents, or chat in English, Chichewa, Chitumbuka, and Chiyao.</p>";
       chatBox.appendChild(hero);
       return;
     }
@@ -974,6 +975,77 @@
 
   closePreviewBtn.onclick = function () { previewPane.classList.remove("open"); };
 
+  function detectEditCommand(text) {
+    const clean = text.trim();
+    const isVideoEdit = /\b(video|clip|recording)\b/i.test(clean) && /\b(edit|high quality|hd|bright|brighter|enhance|sharpen|contrast|black and white|grayscale|warm|cool|filter|send|export|improve)\b/i.test(clean);
+    if (isVideoEdit) return { type: "video", instruction: clean };
+
+    const isPhotoEdit = /\b(edit|enhance|brighten|make\s+it|change|turn|convert|retouch|sharpen|high quality|hd|remove|replace|add)\b/i.test(clean) && /\b(photo|picture|image|pic|background|face|it|this|that)\b/i.test(clean);
+    if (isPhotoEdit) return { type: "image", instruction: clean };
+
+    return null;
+  }
+
+  function processVideoWithFilters(videoSrc, instruction) {
+    return new Promise(function (resolve, reject) {
+      const v = document.createElement("video");
+      v.src = videoSrc;
+      v.muted = true;
+      v.playsInline = true;
+      v.crossOrigin = "anonymous";
+
+      v.onloadedmetadata = function () {
+        const w = Math.max(v.videoWidth || 1280, 720);
+        const h = Math.max(v.videoHeight || 720, 480);
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+
+        let filterStr = "contrast(1.18) saturate(1.2) brightness(1.12)";
+        if (/bright/i.test(instruction)) filterStr = "brightness(1.45) contrast(1.15) saturate(1.15)";
+        else if (/black and white|grayscale/i.test(instruction)) filterStr = "grayscale(100%) contrast(1.25)";
+        else if (/warm|sunset/i.test(instruction)) filterStr = "sepia(25%) saturate(1.35) brightness(1.1)";
+        else if (/cool|blue/i.test(instruction)) filterStr = "hue-rotate(15deg) saturate(1.2) contrast(1.15)";
+
+        const stream = canvas.captureStream(30);
+        let rec;
+        try {
+          rec = new MediaRecorder(stream, { mimeType: "video/webm", videoBitsPerSecond: 5000000 });
+        } catch (e) {
+          rec = new MediaRecorder(stream);
+        }
+
+        const chunks = [];
+        rec.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+        rec.onstop = function () {
+          const outBlob = new Blob(chunks, { type: "video/webm" });
+          resolve(URL.createObjectURL(outBlob));
+        };
+
+        rec.start();
+        v.currentTime = 0;
+        v.play().then(function () {
+          function drawFrame() {
+            if (v.paused || v.ended) {
+              if (rec.state === "recording") rec.stop();
+              return;
+            }
+            ctx.filter = filterStr;
+            ctx.drawImage(v, 0, 0, w, h);
+            requestAnimationFrame(drawFrame);
+          }
+          drawFrame();
+        }).catch(reject);
+
+        v.onended = function () {
+          if (rec.state === "recording") rec.stop();
+        };
+      };
+      v.onerror = function () { reject(new Error("Could not load video for editing.")); };
+    });
+  }
+
   function extractImagePrompt(text) {
     const clean = text.trim();
     if (clean.toLowerCase().startsWith("/imagine ")) return clean.slice(9).trim();
@@ -1005,6 +1077,84 @@
       s.title = (text || (attachedVideoUrl ? "Video" : (attachedFile ? attachedFile.name : "Photo"))).slice(0, 28);
     }
 
+    if (attachedImageBase64 && !attachedVideoUrl) lastSessionImageBase64 = attachedImageBase64;
+    if (attachedVideoUrl) lastSessionVideoUrl = attachedVideoUrl;
+
+    const editCmd = detectEditCommand(text);
+    const targetVid = attachedVideoUrl || lastSessionVideoUrl;
+    const targetImg = (!attachedVideoUrl ? (attachedImageBase64 || lastSessionImageBase64) : null);
+
+    if (editCmd && editCmd.type === "video" && targetVid) {
+      if (!isUnlimitedUser()) incrementUsedCount();
+      appendBubble(text, "user", true, null, null, attachedVideoUrl || null);
+      s.messages.push({ role: "user", content: text });
+      saveSessions();
+      attachedVideoUrl = null;
+      attachedImageBase64 = null;
+      fileBadge.style.display = "none";
+      userInput.value = "";
+      sendBtn.disabled = true;
+
+      const loading = appendBubble("🎬 Rendering High-Quality Edited Video...", "ai");
+      try {
+        const editedVidUrl = await processVideoWithFilters(targetVid, editCmd.instruction);
+        lastSessionVideoUrl = editedVidUrl;
+        loading.row.remove();
+        appendBubble("✨ **High-Quality Edited Video** (" + editCmd.instruction + ")", "user", true, null, null, editedVidUrl);
+        s.messages.push({ role: "assistant", content: "Rendered High-Quality Video: " + editCmd.instruction });
+        saveSessions();
+      } catch (err) {
+        loading.bubble.textContent = "Video edit notice: " + err.message;
+      } finally {
+        sendBtn.disabled = false;
+        userInput.focus();
+      }
+      return;
+    }
+
+    if (editCmd && editCmd.type === "image" && targetImg) {
+      if (!isUnlimitedUser()) incrementUsedCount();
+      appendBubble(text, "user", true, attachedImageBase64 || null);
+      s.messages.push({ role: "user", content: text });
+      saveSessions();
+      attachedImageBase64 = null;
+      fileBadge.style.display = "none";
+      fileInput.value = "";
+      userInput.value = "";
+      sendBtn.disabled = true;
+
+      const loading = appendBubble("🎨 Editing picture as commanded...", "ai");
+      try {
+        const token = await getValidIdToken();
+        const res = await fetch("/.netlify/functions/image", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + token
+          },
+          body: JSON.stringify({ prompt: editCmd.instruction, imageBase64: targetImg })
+        });
+        const data = await res.json();
+        if (data.imageUrl) {
+          lastSessionImageBase64 = data.imageUrl;
+          loading.row.remove();
+          const newIdx = s.messages.length;
+          const mKey = s.id + "_" + newIdx;
+          appendImageBubble("Edited: " + editCmd.instruction, data.imageUrl, true, mKey);
+          s.messages.push({ role: "assistant", content: "Edited: " + editCmd.instruction, imageUrl: data.imageUrl });
+          saveSessions();
+        } else {
+          loading.bubble.textContent = data.error || "Could not edit picture right now.";
+        }
+      } catch (err) {
+        loading.bubble.textContent = "Image edit error: " + err.message;
+      } finally {
+        sendBtn.disabled = false;
+        userInput.focus();
+      }
+      return;
+    }
+
     const imgPrompt = (!attachedImageBase64 && !attachedFile && !attachedVideoUrl) ? extractImagePrompt(text) : null;
     if (imgPrompt) {
       if (!isUnlimitedUser()) incrementUsedCount();
@@ -1027,6 +1177,7 @@
         });
         const data = await res.json();
         if (data.imageUrl) {
+          lastSessionImageBase64 = data.imageUrl;
           loading.row.remove();
           const newIdx = s.messages.length;
           const mKey = s.id + "_" + newIdx;
