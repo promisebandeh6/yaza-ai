@@ -104,6 +104,7 @@
   let recordedChunks = [];
   let lastSessionImageBase64 = null;
   let lastSessionVideoUrl = null;
+  let pendingMediaType = null;
   let billingCycle = "monthly";
   let selectedPlan = "Pro";
 
@@ -150,9 +151,11 @@
     currentPlanBadge.style.display = "none";
   }
 
-  async function getValidIdToken() {
+  async function getValidIdToken(forceRefresh) {
     if (!currentUser) return "";
-    if (currentUser.refreshToken) {
+    const now = Date.now();
+    const isExpired = !currentUser.tokenExpiresAt || now >= (currentUser.tokenExpiresAt - 120000);
+    if ((forceRefresh || isExpired) && currentUser.refreshToken) {
       try {
         const r = await fetch("https://" + tokenHost + "/v1/token?key=" + FIREBASE_API_KEY, {
           method: "POST",
@@ -164,6 +167,7 @@
           if (d.id_token) {
             currentUser.idToken = d.id_token;
             currentUser.refreshToken = d.refresh_token || currentUser.refreshToken;
+            currentUser.tokenExpiresAt = Date.now() + (Number(d.expires_in || 3600) * 1000);
             localStorage.setItem("yaza_fb_user", JSON.stringify(currentUser));
             return currentUser.idToken;
           }
@@ -252,6 +256,9 @@
       authScreen.style.display = "flex";
       return;
     }
+    if (!user.tokenExpiresAt) {
+      user.tokenExpiresAt = Date.now() + 3300000;
+    }
     localStorage.setItem("yaza_fb_user", JSON.stringify(user));
     authScreen.style.display = "none";
     authError.textContent = "";
@@ -302,7 +309,8 @@
         uid: data.localId,
         email: data.email,
         idToken: data.idToken,
-        refreshToken: data.refreshToken
+        refreshToken: data.refreshToken,
+        tokenExpiresAt: Date.now() + (Number(data.expiresIn || 3600) * 1000)
       });
     } catch (err) {
       authError.textContent = err.message;
@@ -457,6 +465,7 @@
     const id = Date.now().toString();
     sessions.unshift({ id: id, title: "New Chat", messages: new Array(), docContext: null });
     currentId = id;
+    pendingMediaType = null;
     setSidebarOpen(false);
     saveSessions();
     renderChat();
@@ -486,7 +495,7 @@
         chatMenu.classList.add("open");
       };
       item.appendChild(d);
-      item.onclick = function () { currentId = s.id; setSidebarOpen(false); renderSidebar(); renderChat(); };
+      item.onclick = function () { currentId = s.id; pendingMediaType = null; setSidebarOpen(false); renderSidebar(); renderChat(); };
       historyList.appendChild(item);
     });
   }
@@ -1003,14 +1012,47 @@
 
   closePreviewBtn.onclick = function () { previewPane.classList.remove("open"); };
 
+  function editDistance(a, b) {
+    const m = a.length;
+    const n = b.length;
+    if (Math.abs(m - n) > 3) return 99;
+    const dp = Array.from({ length: m + 1 }, function (_, i) {
+      return Array.from({ length: n + 1 }, function (_, j) { return i === 0 ? j : (j === 0 ? i : 0); });
+    });
+    for (let i = 1; i <= m; i++) {
+      for (let j = 1; j <= n; j++) {
+        dp[i][j] = a[i - 1] === b[j - 1]
+          ? dp[i - 1][j - 1]
+          : 1 + Math.min(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1]);
+      }
+    }
+    return dp[m][n];
+  }
+
+  function tokenMatchesConcept(token, targets) {
+    const cleanTok = token.replace(/^a(?=[a-z]{4,})/, "");
+    for (const t of targets) {
+      if (cleanTok === t || token === t) return true;
+      if (cleanTok.length >= 4 && editDistance(cleanTok, t) <= (t.length >= 6 ? 2 : 1)) return true;
+    }
+    return false;
+  }
+
   function detectEditCommand(text) {
     const clean = text.trim();
-    const isVideoEdit = /\b(video|clip|recording)\b/i.test(clean) && /\b(edit|high quality|hd|bright|brighter|enhance|sharpen|contrast|black and white|grayscale|warm|cool|filter|send|export|improve)\b/i.test(clean);
-    if (isVideoEdit) return { type: "video", instruction: clean };
+    const tokens = clean.toLowerCase().replace(/[^a-z0-9\s]/g, " ").split(/\s+/).filter(Boolean);
+    const hasEditVerb = tokens.some(function (t) {
+      return tokenMatchesConcept(t, ["edit", "enhance", "brighten", "bright", "change", "turn", "convert", "retouch", "sharpen", "improve", "filter", "export", "fix", "quality"]);
+    });
+    const hasVideoNoun = tokens.some(function (t) {
+      return tokenMatchesConcept(t, ["video", "clip", "recording", "kanema"]);
+    });
+    const hasPhotoNoun = tokens.some(function (t) {
+      return tokenMatchesConcept(t, ["photo", "picture", "image", "background", "face", "chithunzi"]);
+    });
 
-    const isPhotoEdit = /\b(edit|enhance|brighten|make\s+it|change|turn|convert|retouch|sharpen|high quality|hd|remove|replace|add)\b/i.test(clean) && /\b(photo|picture|image|pic|background|face|it|this|that)\b/i.test(clean);
-    if (isPhotoEdit) return { type: "image", instruction: clean };
-
+    if (hasEditVerb && hasVideoNoun) return { type: "video", instruction: clean };
+    if (hasEditVerb && hasPhotoNoun) return { type: "image", instruction: clean };
     return null;
   }
 
@@ -1074,15 +1116,114 @@
     });
   }
 
-  function extractImagePrompt(text) {
+  function createAnimatedVideoFromImage(imageUrl) {
+    return new Promise(function (resolve, reject) {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      img.onload = function () {
+        const w = 854;
+        const h = 480;
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        const stream = canvas.captureStream(30);
+        let rec;
+        try {
+          rec = new MediaRecorder(stream, { mimeType: "video/webm", videoBitsPerSecond: 4000000 });
+        } catch (e) {
+          rec = new MediaRecorder(stream);
+        }
+        const chunks = [];
+        rec.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+        rec.onstop = function () {
+          resolve(URL.createObjectURL(new Blob(chunks, { type: "video/webm" })));
+        };
+        rec.start();
+        const totalFrames = 120;
+        let frame = 0;
+        function step() {
+          if (frame >= totalFrames) {
+            if (rec.state === "recording") rec.stop();
+            return;
+          }
+          const progress = frame / totalFrames;
+          const scale = 1 + progress * 0.16;
+          const dw = w * scale;
+          const dh = h * scale;
+          const dx = -(dw - w) * (0.3 + 0.4 * progress);
+          const dy = -(dh - h) * 0.5;
+          ctx.clearRect(0, 0, w, h);
+          ctx.drawImage(img, dx, dy, dw, dh);
+          frame++;
+          requestAnimationFrame(step);
+        }
+        step();
+      };
+      img.onerror = function () { reject(new Error("Could not animate scene.")); };
+      img.src = imageUrl;
+    });
+  }
+
+  function parseMediaIntent(text) {
     const clean = text.trim();
-    if (clean.toLowerCase().startsWith("/imagine ")) return clean.slice(9).trim();
-    const m = clean.match(/^(?:can\s+you\s+|could\s+you\s+|please\s+)?(?:send|show|give\s+me|find|draw|paint|sketch|generate|create|make|design|render)\s+(?:me\s+)?(?:an?\s+|the\s+|some\s+)?(?:real\s+|ai\s+)?(?:image|picture|photo|pic|portrait|illustration|art|artwork|drawing|logo|poster|wallpaper)s?\s*(?:of\s+|for\s+|showing\s+|with\s+)?(.+)/i);
-    if (m && m[1]) return m[1].replace(/[?.!]+$/, "").trim();
-    const directNoun = clean.match(/^(?:an?\s+)?(?:image|picture|photo|pic|portrait|illustration|drawing|logo)\s+(?:of\s+|for\s+|showing\s+)(.+)/i);
-    if (directNoun && directNoun[1]) return directNoun[1].replace(/[?.!]+$/, "").trim();
-    const drawDirect = clean.match(/^(?:can\s+you\s+|please\s+)?(?:draw|paint|sketch)\s+(?:me\s+)?(?:an?\s+)?(.+)/i);
-    if (drawDirect && drawDirect[1]) return drawDirect[1].replace(/[?.!]+$/, "").trim();
+    const lower = clean.toLowerCase();
+
+    if (lower.startsWith("/imagine ")) {
+      return { type: "image", prompt: clean.slice(9).trim() };
+    }
+
+    if (pendingMediaType && clean.length > 0 && clean.length < 150 && !/^(no|cancel|stop|nevermind|why|what|how|who)\b/i.test(lower)) {
+      const chosenType = pendingMediaType;
+      pendingMediaType = null;
+      return { type: chosenType, prompt: clean.replace(/[?.!]+$/, "").trim() };
+    }
+
+    const rawWords = clean.replace(/[?.!,]+$/g, "").split(/\s+/).filter(Boolean);
+    const lowerWords = rawWords.map(function (w) { return w.toLowerCase(); });
+
+    const actionTargets = ["generate", "create", "make", "draw", "paint", "sketch", "send", "show", "give", "want", "need", "produce", "render", "design"];
+    const videoTargets = ["video", "clip", "animation", "movie", "kanema"];
+    const imageTargets = ["picture", "photo", "image", "portrait", "drawing", "logo", "poster", "wallpaper", "chithunzi", "pic"];
+
+    let actionIdx = -1;
+    let videoIdx = -1;
+    let imageIdx = -1;
+
+    for (let i = 0; i < lowerWords.length; i++) {
+      const w = lowerWords[i];
+      if (actionIdx === -1 && tokenMatchesConcept(w, actionTargets)) actionIdx = i;
+      if (videoIdx === -1 && tokenMatchesConcept(w, videoTargets)) videoIdx = i;
+      if (imageIdx === -1 && tokenMatchesConcept(w, imageTargets)) imageIdx = i;
+    }
+
+    if (videoIdx !== -1 && (actionIdx !== -1 || videoIdx <= 2)) {
+      const subjectTokens = rawWords.slice(videoIdx + 1).filter(function (w, idx) {
+        return !(idx === 0 && /^(of|for|showing|about|with|on)$/i.test(w));
+      });
+      const subject = subjectTokens.join(" ").trim();
+      if (!subject || subject.length < 2) return { type: "ask_video" };
+      return { type: "video", prompt: subject };
+    }
+
+    if (imageIdx !== -1 && (actionIdx !== -1 || imageIdx <= 2)) {
+      const subjectTokens = rawWords.slice(imageIdx + 1).filter(function (w, idx) {
+        return !(idx === 0 && /^(of|for|showing|about|with|on)$/i.test(w));
+      });
+      const subject = subjectTokens.join(" ").trim();
+      if (!subject || subject.length < 2) return { type: "ask_image" };
+      return { type: "image", prompt: subject };
+    }
+
+    if (actionIdx !== -1 && tokenMatchesConcept(lowerWords[actionIdx], ["draw", "paint", "sketch"])) {
+      const subjectTokens = rawWords.slice(actionIdx + 1).filter(function (w, idx) {
+        return !(idx === 0 && /^(me|a|an|the)$/i.test(w));
+      });
+      const subject = subjectTokens.join(" ").trim();
+      if (!subject || subject.length < 2) return { type: "ask_image" };
+      return { type: "image", prompt: subject };
+    }
+
     return null;
   }
 
@@ -1183,8 +1324,35 @@
       return;
     }
 
-    const imgPrompt = (!attachedImageBase64 && !attachedFile && !attachedVideoUrl) ? extractImagePrompt(text) : null;
-    if (imgPrompt) {
+    const mediaIntent = (!attachedImageBase64 && !attachedFile && !attachedVideoUrl) ? parseMediaIntent(text) : null;
+
+    if (mediaIntent && mediaIntent.type === "ask_image") {
+      pendingMediaType = "image";
+      appendBubble(text, "user");
+      s.messages.push({ role: "user", content: text });
+      const askMsg = "What would you like me to show in the picture? (For example: **a lion in Malawi**, **a modern house**, or **Lionel Messi playing football**)";
+      const newIdx = s.messages.length;
+      appendBubble(askMsg, "ai", true, null, s.id + "_" + newIdx);
+      s.messages.push({ role: "assistant", content: askMsg });
+      saveSessions();
+      userInput.value = "";
+      return;
+    }
+
+    if (mediaIntent && mediaIntent.type === "ask_video") {
+      pendingMediaType = "video";
+      appendBubble(text, "user");
+      s.messages.push({ role: "user", content: text });
+      const askMsg = "What would you like to see in the video? (For example: **Lionel Messi running with a ball** or **elephants walking at sunset**)";
+      const newIdx = s.messages.length;
+      appendBubble(askMsg, "ai", true, null, s.id + "_" + newIdx);
+      s.messages.push({ role: "assistant", content: askMsg });
+      saveSessions();
+      userInput.value = "";
+      return;
+    }
+
+    if (mediaIntent && mediaIntent.type === "video") {
       if (!isUnlimitedUser()) incrementUsedCount();
       appendBubble(text, "user");
       s.messages.push({ role: "user", content: text });
@@ -1192,7 +1360,7 @@
       userInput.value = "";
       sendBtn.disabled = true;
 
-      const loading = appendBubble("🎨 Generating picture...", "ai");
+      const loading = appendBubble("🎬 Generating AI motion video for **" + mediaIntent.prompt + "**...", "ai");
       try {
         const token = await getValidIdToken();
         const res = await fetch("/.netlify/functions/image", {
@@ -1201,7 +1369,46 @@
             "Content-Type": "application/json",
             "Authorization": "Bearer " + token
           },
-          body: JSON.stringify({ prompt: imgPrompt })
+          body: JSON.stringify({ prompt: mediaIntent.prompt + ", cinematic action shot, dynamic motion, ultra detailed" })
+        });
+        const data = await res.json();
+        if (data.imageUrl) {
+          const motionVidUrl = await createAnimatedVideoFromImage(data.imageUrl);
+          lastSessionVideoUrl = motionVidUrl;
+          loading.row.remove();
+          appendBubble("🎬 **AI Generated Video:** " + mediaIntent.prompt, "user", true, null, null, motionVidUrl);
+          s.messages.push({ role: "assistant", content: "Generated AI Video: " + mediaIntent.prompt });
+          saveSessions();
+        } else {
+          loading.bubble.textContent = data.error || "Could not generate video right now.";
+        }
+      } catch (err) {
+        loading.bubble.textContent = "Video generation error: " + err.message;
+      } finally {
+        sendBtn.disabled = false;
+        userInput.focus();
+      }
+      return;
+    }
+
+    if (mediaIntent && mediaIntent.type === "image") {
+      if (!isUnlimitedUser()) incrementUsedCount();
+      appendBubble(text, "user");
+      s.messages.push({ role: "user", content: text });
+      saveSessions();
+      userInput.value = "";
+      sendBtn.disabled = true;
+
+      const loading = appendBubble("🎨 Generating picture of **" + mediaIntent.prompt + "**...", "ai");
+      try {
+        const token = await getValidIdToken();
+        const res = await fetch("/.netlify/functions/image", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + token
+          },
+          body: JSON.stringify({ prompt: mediaIntent.prompt })
         });
         const data = await res.json();
         if (data.imageUrl) {
@@ -1209,8 +1416,8 @@
           loading.row.remove();
           const newIdx = s.messages.length;
           const mKey = s.id + "_" + newIdx;
-          appendImageBubble(imgPrompt, data.imageUrl, true, mKey);
-          s.messages.push({ role: "assistant", content: imgPrompt, imageUrl: data.imageUrl });
+          appendImageBubble(mediaIntent.prompt, data.imageUrl, true, mKey);
+          s.messages.push({ role: "assistant", content: mediaIntent.prompt, imageUrl: data.imageUrl });
           saveSessions();
         } else {
           loading.bubble.textContent = data.error || "Could not generate picture right now.";
