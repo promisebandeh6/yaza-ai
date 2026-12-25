@@ -104,6 +104,7 @@
   let recordedChunks = [];
   let lastSessionImageBase64 = null;
   let lastSessionVideoUrl = null;
+  let lastMediaPrompt = "";
   let lastGeneratedDoc = null;
   let pendingMediaType = null;
   let billingCycle = "monthly";
@@ -276,7 +277,7 @@
         email: data.email,
         idToken: data.idToken,
         refreshToken: data.refreshToken,
-        tokenExpiresAt: Date.now() + (Number(d.expiresIn || 3600) * 1000)
+        tokenExpiresAt: Date.now() + (Number(data.expiresIn || 3600) * 1000)
       });
     } catch (err) {
       authError.textContent = err.message;
@@ -1184,7 +1185,7 @@
 
     const isRevision = Boolean(lastGeneratedDoc) &&
       /\b(change|update|edit|modify|revise|replace|add|remove|fix|make\s+the|set\s+the|instead)\b/i.test(lower) &&
-      !/\b(video|clip|picture|photo|image)\b/i.test(lower);
+      !/\b(video|clip|picture|photo|image|logo)\b/i.test(lower);
 
     const wantsDoc = /\b(pdf|document|doc|docx|word\s+file|a4\s+page|question\s+paper|exam\s+paper|assignment|handout|study\s+notes)\b/i.test(lower);
     const wantsCreate = /\b(send|generate|create|make|write|prepare|draft|give|design|export|download|want|need)\b/i.test(lower);
@@ -1434,26 +1435,50 @@
       filename: title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 48) + ".pdf"
     };
   }
-  function parseMediaIntent(text) {
+  function extractRecentSubject(session) {
+    if (!session || !Array.isArray(session.messages) || !session.messages.length) return "";
+    for (let i = session.messages.length - 1; i >= Math.max(0, session.messages.length - 4); i--) {
+      const m = session.messages[i];
+      if (m.role === "assistant" && m.content) {
+        if (/promise bande/i.test(m.content)) return "Promise Bande";
+        const boldMatch = m.content.match(/\*\*([A-Z][A-Za-z0-9\s.-]{2,45})\*\*/);
+        if (boldMatch) return boldMatch[1].trim();
+      }
+      if (m.role === "user" && m.content && m.content.length > 3) {
+        const cleaned = m.content
+          .replace(/^(who\s+is|who\s+created|who\s+built|explain|tell\s+me\s+about|what\s+is)\s+/i, "")
+          .replace(/[?.!]+$/, "")
+          .trim();
+        if (cleaned.length >= 2 && cleaned.length <= 60) return cleaned;
+      }
+    }
+    return "";
+  }
+
+  function parseMediaIntent(text, session) {
     const clean = text.trim();
     const lower = clean.toLowerCase();
 
     if (lower.startsWith("/imagine ")) {
-      return { type: "image", prompt: clean.slice(9).trim() };
+      return { type: "image", prompt: clean.slice(9).trim(), preferReal: false };
+    }
+
+    if (/^(real\s+one|the\s+real\s+one|official\s+one|authentic\s+one|real\s+logo|real\s+photo)$/i.test(lower) && lastMediaPrompt) {
+      return { type: "image", prompt: lastMediaPrompt + " official", preferReal: true };
     }
 
     if (pendingMediaType && clean.length > 0 && clean.length < 150 && !/^(no|cancel|stop|nevermind|why|what|how|who)\b/i.test(lower)) {
       const chosenType = pendingMediaType;
       pendingMediaType = null;
-      return { type: chosenType, prompt: clean.replace(/[?.!]+$/, "").trim() };
+      return { type: chosenType, prompt: clean.replace(/[?.!]+$/, "").trim(), preferReal: /\b(logo|official|real)\b/i.test(lower) };
     }
 
     const rawWords = clean.replace(/[?.!,]+$/g, "").split(/\s+/).filter(Boolean);
     const lowerWords = rawWords.map(function (w) { return w.toLowerCase(); });
 
-    const actionTargets = ["generate", "create", "make", "draw", "paint", "sketch", "send", "show", "give", "want", "need", "produce", "render", "design"];
+    const actionTargets = ["generate", "create", "make", "draw", "paint", "sketch", "send", "show", "give", "want", "need", "produce", "render", "design", "find", "get"];
     const videoTargets = ["video", "clip", "animation", "movie", "kanema"];
-    const imageTargets = ["picture", "photo", "image", "portrait", "drawing", "logo", "poster", "wallpaper", "chithunzi", "pic"];
+    const imageTargets = ["picture", "photo", "image", "portrait", "drawing", "logo", "emblem", "crest", "poster", "wallpaper", "chithunzi", "pic"];
 
     let actionIdx = -1;
     let videoIdx = -1;
@@ -1467,21 +1492,36 @@
     }
 
     if (videoIdx !== -1 && (actionIdx !== -1 || videoIdx <= 2)) {
-      const subjectTokens = rawWords.slice(videoIdx + 1).filter(function (w, idx) {
-        return !(idx === 0 && /^(of|for|showing|about|with|on)$/i.test(w));
+      const afterTokens = rawWords.slice(videoIdx + 1).filter(function (w, idx) {
+        return !(idx === 0 && /^(of|for|showing|about|with|on|a|an|the)$/i.test(w));
       });
-      const subject = subjectTokens.join(" ").trim();
+      const beforeTokens = rawWords.slice(actionIdx !== -1 ? actionIdx + 1 : 0, videoIdx).filter(function (w) {
+        return !/^(me|a|an|the|of|for)$/i.test(w);
+      });
+      let subject = (afterTokens.length ? afterTokens : beforeTokens).join(" ").trim();
+      if (/^(his|her|their|its|that|this)$/i.test(subject)) {
+        subject = extractRecentSubject(session);
+      }
       if (!subject || subject.length < 2) return { type: "ask_video" };
       return { type: "video", prompt: subject };
     }
 
-    if (imageIdx !== -1 && (actionIdx !== -1 || imageIdx <= 2)) {
-      const subjectTokens = rawWords.slice(imageIdx + 1).filter(function (w, idx) {
-        return !(idx === 0 && /^(of|for|showing|about|with|on)$/i.test(w));
+    if (imageIdx !== -1 && (actionIdx !== -1 || imageIdx <= 3)) {
+      const mediaWord = lowerWords[imageIdx];
+      const isLogoWord = tokenMatchesConcept(mediaWord, ["logo", "emblem", "crest"]);
+      const afterTokens = rawWords.slice(imageIdx + 1).filter(function (w, idx) {
+        return !(idx === 0 && /^(of|for|showing|about|with|on|a|an|the)$/i.test(w));
       });
-      const subject = subjectTokens.join(" ").trim();
+      const beforeTokens = rawWords.slice(actionIdx !== -1 ? actionIdx + 1 : 0, imageIdx).filter(function (w) {
+        return !/^(me|a|an|the|of|for)$/i.test(w);
+      });
+      let subject = (afterTokens.length ? afterTokens : beforeTokens).join(" ").trim();
+      if (/^(his|her|their|its|that|this)$/i.test(subject)) {
+        subject = extractRecentSubject(session);
+      }
       if (!subject || subject.length < 2) return { type: "ask_image" };
-      return { type: "image", prompt: subject };
+      const finalPrompt = isLogoWord && !/\blogo\b/i.test(subject) ? (subject + " logo") : subject;
+      return { type: "image", prompt: finalPrompt, preferReal: isLogoWord || /\b(official|real)\b/i.test(lower) };
     }
 
     if (actionIdx !== -1 && tokenMatchesConcept(lowerWords[actionIdx], ["draw", "paint", "sketch"])) {
@@ -1490,7 +1530,7 @@
       });
       const subject = subjectTokens.join(" ").trim();
       if (!subject || subject.length < 2) return { type: "ask_image" };
-      return { type: "image", prompt: subject };
+      return { type: "image", prompt: subject, preferReal: false };
     }
 
     return null;
@@ -1606,7 +1646,7 @@
       userInput.value = "";
       sendBtn.disabled = true;
 
-      const loading = appendBubble("📄 Drafting lecturer-grade academic document & formatting A4 " + docIntent.format.toUpperCase() + "...", "ai");
+      const loading = appendBubble("📄 Drafting academic document & formatting A4 " + docIntent.format.toUpperCase() + "...", "ai");
       try {
         const token = await getValidIdToken();
         const docPrompt = docIntent.isRevision
@@ -1617,12 +1657,12 @@
               lastGeneratedDoc.content
             ].join("\n")
           : [
-              "Write a comprehensive, lecturer-grade, publication-ready academic document for this request: \"" + docIntent.rawRequest + "\".",
-              "Formatting & Academic Quality Rules:",
+              "Write a comprehensive, publication-ready document for this request: \"" + docIntent.rawRequest + "\".",
+              "Formatting Rules:",
               "- Start directly with the clean Document Title on Line 1 (no 'Here is your PDF' intro).",
-              "- Use clean Markdown tables (| Column 1 | Column 2 |) for accounting journal entries, trial balances, or grading rubrics, and NEVER put <br> tags or arrows inside table cells.",
+              "- Use clean Markdown tables (| Column 1 | Column 2 |) for structured data or schedules, and NEVER put <br> tags inside table cells.",
               "- If it is an exam or question paper, include official university exam instructions, duration, total marks, and clear Sections (Section A, Section B, Section C) with mark allocations.",
-              "- If it is a study guide or assignment topic (such as Accounting Cycle, Business Management, Entrepreneurship, or Marketing), provide thorough step-by-step explanations, accurate double-entry examples, and a 'Recommended Authors & Textbooks' section citing real authoritative scholars."
+              "- If it is a study guide or assignment topic, provide thorough step-by-step explanations, accurate examples, and a 'Recommended Authors & Textbooks' section citing real scholars."
             ].join("\n");
 
         const res = await fetch("/.netlify/functions/chat", {
@@ -1658,7 +1698,7 @@
         const b = document.createElement("div");
         b.className = "msg";
         b.innerHTML = "<strong>📄 " + cleanTitle.replace(/</g, "&lt;") + "</strong>" +
-          "<p style='margin-top:6px;color:#cbd5e1;'>Your formatted A4 " + docIntent.format.toUpperCase() + " document is ready with structured tables and academic citations" + (docIntent.instInfo ? " for <strong>" + docIntent.instInfo.name + "</strong>." : ".") + "</p>" +
+          "<p style='margin-top:6px;color:#cbd5e1;'>Your formatted A4 " + docIntent.format.toUpperCase() + " document is ready" + (docIntent.instInfo ? " for <strong>" + docIntent.instInfo.name + "</strong>." : ".") + "</p>" +
           "<a href='" + builtDoc.url + "' download='" + builtDoc.filename + "' class='img-dl-btn'>⬇ Download " + builtDoc.filename + "</a>";
         row.appendChild(b);
         const newIdx = s.messages.length;
@@ -1677,13 +1717,13 @@
       return;
     }
 
-    const mediaIntent = (!attachedImageBase64 && !attachedFile && !attachedVideoUrl) ? parseMediaIntent(text) : null;
+    const mediaIntent = (!attachedImageBase64 && !attachedFile && !attachedVideoUrl) ? parseMediaIntent(text, s) : null;
 
     if (mediaIntent && mediaIntent.type === "ask_image") {
       pendingMediaType = "image";
       appendBubble(text, "user");
       s.messages.push({ role: "user", content: text });
-      const askMsg = "What would you like me to show in the picture? (For example: **a lion in Malawi**, **a modern house**, or **Lionel Messi playing football**)";
+      const askMsg = "What subject or scene would you like in the picture?";
       const newIdx = s.messages.length;
       appendBubble(askMsg, "ai", true, null, s.id + "_" + newIdx);
       s.messages.push({ role: "assistant", content: askMsg });
@@ -1696,7 +1736,7 @@
       pendingMediaType = "video";
       appendBubble(text, "user");
       s.messages.push({ role: "user", content: text });
-      const askMsg = "What would you like to see in the video? (For example: **Lionel Messi running with a ball** or **elephants walking at sunset**)";
+      const askMsg = "What action or scene would you like to see in the video?";
       const newIdx = s.messages.length;
       appendBubble(askMsg, "ai", true, null, s.id + "_" + newIdx);
       s.messages.push({ role: "assistant", content: askMsg });
@@ -1746,13 +1786,14 @@
 
     if (mediaIntent && mediaIntent.type === "image") {
       if (!isUnlimitedUser()) incrementUsedCount();
+      lastMediaPrompt = mediaIntent.prompt;
       appendBubble(text, "user");
       s.messages.push({ role: "user", content: text });
       saveSessions();
       userInput.value = "";
       sendBtn.disabled = true;
 
-      const loading = appendBubble("🎨 Generating picture of **" + mediaIntent.prompt + "**...", "ai");
+      const loading = appendBubble((mediaIntent.preferReal ? "🔍 Fetching official image for **" : "🎨 Generating picture of **") + mediaIntent.prompt + "**...", "ai");
       try {
         const token = await getValidIdToken();
         const res = await fetch("/.netlify/functions/image", {
@@ -1761,7 +1802,7 @@
             "Content-Type": "application/json",
             "Authorization": "Bearer " + token
           },
-          body: JSON.stringify({ prompt: mediaIntent.prompt })
+          body: JSON.stringify({ prompt: mediaIntent.prompt, preferReal: Boolean(mediaIntent.preferReal) })
         });
         const data = await res.json();
         if (data.imageUrl) {
@@ -1773,7 +1814,7 @@
           s.messages.push({ role: "assistant", content: mediaIntent.prompt, imageUrl: data.imageUrl });
           saveSessions();
         } else {
-          loading.bubble.textContent = data.error || "Could not generate picture right now.";
+          loading.bubble.textContent = data.error || "Could not retrieve picture right now.";
         }
       } catch (err) {
         loading.bubble.textContent = "Image server error: " + err.message;
