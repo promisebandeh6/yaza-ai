@@ -58,7 +58,7 @@
     header { padding: 12px 20px; background: rgba(10, 10, 16, 0.78); backdrop-filter: blur(14px); border-bottom: 1px solid rgba(139, 92, 246, 0.16); display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0; }
     .header-left { display: flex; align-items: center; gap: 10px; }
     .menu-toggle { display: none; background: rgba(139, 92, 246, 0.15); border: 1px solid rgba(139, 92, 246, 0.25); color: #ffffff; font-size: 1.15rem; width: 34px; height: 34px; border-radius: 9px; cursor: pointer; align-items: center; justify-content: center; }
-    .brand { display: flex; align-items: center; gap: 9px; font-weight: 800; font-size: 1.1rem; letter-spacing: -0.02em; background: linear-gradient(90deg, #ffffff 0%, #c4b5fd 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    .brand { display: flex; align-items: center; gap: 9px; font-weight: 800; font-size: 1.1rem; letter-spacing: -0.02em; background: linear-gradient(90deg, #ffffff 0%, #c4b5fd 100%); background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
     .logo-wrap { width: 29px; height: 29px; border-radius: 8px; background: #000000; border: 1.5px solid rgba(139, 92, 246, 0.5); display: flex; align-items: center; justify-content: center; overflow: hidden; }
     .logo-wrap img { width: 100%; height: 100%; object-fit: cover; }
     .plan-pill { font-size: 0.74rem; font-weight: 700; padding: 4px 11px; border-radius: 999px; border: 1px solid rgba(139, 92, 246, 0.35); color: #c4b5fd; background: rgba(139, 92, 246, 0.12); cursor: pointer; display: none; }
@@ -66,7 +66,7 @@
     .chat-pane { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
     .chat-container { flex: 1; overflow-y: auto; padding: 20px 24px; display: flex; flex-direction: column; gap: 16px; max-width: 900px; width: 100%; margin: 0 auto; min-height: 0; }
     .welcome-hero { margin: auto; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 28px 16px; gap: 10px; max-width: 560px; }
-    .welcome-hero h1 { font-size: 1.85rem; font-weight: 800; background: linear-gradient(90deg, #ffffff 0%, #c4b5fd 50%, #f472b6 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+    .welcome-hero h1 { font-size: 1.85rem; font-weight: 800; background: linear-gradient(90deg, #ffffff 0%, #c4b5fd 50%, #f472b6 100%); background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
     .welcome-hero p { color: #94a3b8; font-size: 0.96rem; line-height: 1.6; }
     .msg-row { display: flex; flex-direction: column; max-width: 100%; }
     .msg-row.user { align-self: flex-end; align-items: flex-end; max-width: 78%; }
@@ -146,7 +146,7 @@
     .pay-methods { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid rgba(139, 92, 246, 0.22); padding-top: 10px; }
     .local-box { background: #181826; border: 1px solid rgba(139, 92, 246, 0.25); border-radius: 11px; padding: 11px; font-size: 0.82rem; color: #e4e4e7; display: none; flex-direction: column; gap: 8px; }
     .local-box.open { display: flex; }
-    .cam-controls { display: flex; gap: 8px; justify-content: flex-end; }
+    .cam-controls { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
     @media (max-width: 760px) {
       .sidebar { position: fixed; inset: 0 auto 0 0; width: 260px; max-width: 82vw; transform: translateX(-100%); transition: transform 0.25s ease; box-shadow: 12px 0 35px rgba(0,0,0,0.95); }
       .sidebar.open { transform: translateX(0); }
@@ -199,6 +199,7 @@
     <video id="camVideo" autoplay playsinline></video>
     <div class="cam-controls">
       <button type="button" class="send-btn" id="snapBtn">Capture Photo</button>
+      <button type="button" class="send-btn" id="recVidBtn" style="background:linear-gradient(135deg,#ef4444,#ec4899);">🎥 Record Video</button>
       <button type="button" class="action-btn" id="closeCamBtn" style="padding:8px 14px;">Cancel</button>
     </div>
   </div>
