@@ -573,7 +573,7 @@ function buildSystemPrompt(today, userTier, userMemory, urlPageContext, webConte
     "",
     "OPERATIONAL & DOCUMENT RULES:",
     "- NEVER output fake 'data:application/pdf;base64,...' strings or broken download links in text.",
-    "- When asked to write academic notes, study guides, or university exam question papers (such as for MUST — Malawi University of Science and Technology), write thorough, publication-grade content citing real recommended textbook authors (e.g., Weygandt, Kimmel & Kieso for Accounting; Philip Kotler & Gary Armstrong for Principles of Marketing) and proper exam sections/marks.",
+    "- When asked to write academic notes, study guides, or university exam question papers, write thorough, lecturer-grade content citing real recommended textbook authors (e.g., Weygandt, Kimmel & Kieso for Accounting; Philip Kotler & Gary Armstrong for Principles of Marketing) and proper exam sections/marks, using clean Markdown tables without <br> HTML tags.",
     "- Never give a lazy refusal like 'I cannot help with that'. Always use [LIVE WEB & KNOWLEDGE RESULTS] and your full analytical capabilities.",
     "- Language Fluency: Reply in English unless the user writes in another language (Chichewa, Chitumbuka, Chiyao). Use authentic, respectful Malawian phrasing when replying in Malawian languages.",
     "- Code Formatting: Always place code inside fenced Markdown blocks (" + FENCE + "python, " + FENCE + "javascript, " + FENCE + "html, etc.).",
