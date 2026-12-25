@@ -104,6 +104,7 @@
   let recordedChunks = [];
   let lastSessionImageBase64 = null;
   let lastSessionVideoUrl = null;
+  let lastGeneratedDoc = null;
   let pendingMediaType = null;
   let billingCycle = "monthly";
   let selectedPlan = "Pro";
@@ -275,7 +276,7 @@
         email: data.email,
         idToken: data.idToken,
         refreshToken: data.refreshToken,
-        tokenExpiresAt: Date.now() + (Number(data.expiresIn || 3600) * 1000)
+        tokenExpiresAt: Date.now() + (Number(d.expiresIn || 3600) * 1000)
       });
     } catch (err) {
       authError.textContent = err.message;
@@ -460,6 +461,7 @@
     sessions.unshift({ id: id, title: "New Chat", messages: new Array(), docContext: null });
     currentId = id;
     pendingMediaType = null;
+    lastGeneratedDoc = null;
     setSidebarOpen(false);
     saveSessions();
     renderChat();
@@ -489,7 +491,7 @@
         chatMenu.classList.add("open");
       };
       item.appendChild(d);
-      item.onclick = function () { currentId = s.id; pendingMediaType = null; setSidebarOpen(false); renderSidebar(); renderChat(); };
+      item.onclick = function () { currentId = s.id; pendingMediaType = null; lastGeneratedDoc = null; setSidebarOpen(false); renderSidebar(); renderChat(); };
       historyList.appendChild(item);
     });
   }
@@ -794,7 +796,6 @@
     });
     scrollChatToBottom();
   }
-
   function shrinkImageForVision(dataUrl) {
     return new Promise(function (resolve) {
       const img = new Image();
@@ -1159,25 +1160,67 @@
     });
   }
 
+  function extractInstitutionInfo(text) {
+    const knownInstitutions = [
+      { rx: /\b(malawi\s+university\s+of\s+science\s+and\s+technology|must)\b/i, name: "MALAWI UNIVERSITY OF SCIENCE AND TECHNOLOGY (MUST)", search: "Malawi University of Science and Technology" },
+      { rx: /\b(university\s+of\s+malawi|unima)\b/i, name: "UNIVERSITY OF MALAWI (UNIMA)", search: "University of Malawi" },
+      { rx: /\b(malawi\s+university\s+of\s+business\s+and\s+applied\s+sciences|mubas)\b/i, name: "MALAWI UNIVERSITY OF BUSINESS AND APPLIED SCIENCES (MUBAS)", search: "Malawi University of Business and Applied Sciences" },
+      { rx: /\b(lilongwe\s+university\s+of\s+agriculture\s+and\s+natural\s+resources|luanar)\b/i, name: "LILONGWE UNIVERSITY OF AGRICULTURE AND NATURAL RESOURCES (LUANAR)", search: "Lilongwe University of Agriculture and Natural Resources" },
+      { rx: /\b(mzuzu\s+university|mzuni)\b/i, name: "MZUZU UNIVERSITY (MZUNI)", search: "Mzuzu University" }
+    ];
+    for (const inst of knownInstitutions) {
+      if (inst.rx.test(text)) return inst;
+    }
+    const forMatch = text.match(/\b(?:for|of|from)\s+([A-Z][A-Za-z0-9\s&.-]{3,55}(?:University|College|Institute|School|Academy|Bank|Limited|Ltd|Company|Organization))\b/);
+    if (forMatch) {
+      return { name: forMatch[1].trim().toUpperCase(), search: forMatch[1].trim() };
+    }
+    return null;
+  }
+
   function detectDocumentIntent(text) {
     const clean = text.trim();
     const lower = clean.toLowerCase();
+
+    const isRevision = Boolean(lastGeneratedDoc) &&
+      /\b(change|update|edit|modify|revise|replace|add|remove|fix|make\s+the|set\s+the|instead)\b/i.test(lower) &&
+      !/\b(video|clip|picture|photo|image)\b/i.test(lower);
+
     const wantsDoc = /\b(pdf|document|doc|docx|word\s+file|a4\s+page|question\s+paper|exam\s+paper|assignment|handout|study\s+notes)\b/i.test(lower);
     const wantsCreate = /\b(send|generate|create|make|write|prepare|draft|give|design|export|download|want|need)\b/i.test(lower);
-    if (!wantsDoc || !wantsCreate) return null;
 
-    const isWord = /\b(docx|word\s+file|word\s+document)\b/i.test(lower);
-    const wantsMustLogo = /\b(must|malawi\s+university\s+of\s+science)\b/i.test(lower);
+    if (!wantsDoc && !isRevision) return null;
+    if (wantsDoc && !wantsCreate && !isRevision) return null;
+
+    const isWord = /\b(docx|word\s+file|word\s+document)\b/i.test(lower) || (isRevision && lastGeneratedDoc.format === "docx");
+    const instInfo = extractInstitutionInfo(clean) || (isRevision ? lastGeneratedDoc.instInfo : null);
+
     return {
       format: isWord ? "docx" : "pdf",
-      wantsMustLogo: wantsMustLogo,
+      instInfo: instInfo,
+      isRevision: isRevision,
       rawRequest: clean
     };
   }
 
-  function loadLogoDataUrl(customImgBase64) {
+  async function resolveDocumentLogo(customImgBase64, instInfo, token) {
+    if (customImgBase64) return customImgBase64;
+    if (instInfo && instInfo.search) {
+      try {
+        const res = await fetch("/.netlify/functions/image", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + token
+          },
+          body: JSON.stringify({ action: "fetch_logo", institution: instInfo.search })
+        });
+        const data = await res.json();
+        if (data.logoBase64) return data.logoBase64;
+      } catch (e) {}
+      return null;
+    }
     return new Promise(function (resolve) {
-      if (customImgBase64) { resolve(customImgBase64); return; }
       const img = new Image();
       img.crossOrigin = "anonymous";
       img.onload = function () {
@@ -1192,26 +1235,91 @@
     });
   }
 
-  async function buildRealDownloadableDocument(title, bodyMarkdown, format, logoDataUrl, isMustPaper) {
-    const cleanLines = String(bodyMarkdown || "")
-      .replace(new RegExp(FENCE + "[\\s\\S]*?" + FENCE, "g"), "")
+  function sanitizePdfLine(line) {
+    return String(line || "")
+      .replace(/<br\s*\/?>/gi, " | ")
+      .replace(/<[^>]+>/g, "")
       .replace(/\*\*([^*]+)\*\*/g, "$1")
       .replace(/\*([^*]+)\*/g, "$1")
-      .replace(/^#{1,4}\s+/gm, "")
-      .split("\n");
+      .replace(/↑/g, "(Increase)")
+      .replace(/↓/g, "(Decrease)")
+      .replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/g, "")
+      .trim();
+  }
+
+  function parseMarkdownBlocks(rawMd) {
+    const cleanMd = String(rawMd || "").replace(new RegExp(FENCE + "[\\s\\S]*?" + FENCE, "g"), "");
+    const lines = cleanMd.split("\n");
+    const blocks = [];
+    let tableRows = [];
+
+    function flushTable() {
+      if (tableRows.length >= 2) {
+        blocks.push({ type: "table", head: [tableRows[0]], body: tableRows.slice(1) });
+      }
+      tableRows = [];
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trim();
+      if (!trimmed) {
+        flushTable();
+        blocks.push({ type: "space" });
+        continue;
+      }
+      if (/^[-*_]{3,}$/.test(trimmed)) {
+        flushTable();
+        blocks.push({ type: "rule" });
+        continue;
+      }
+      if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+        if (/^\|[\s:-]+\|/.test(trimmed) && !/[a-zA-Z0-9]/.test(trimmed)) continue;
+        const rawCells = trimmed.split("|").slice(1, -1);
+        const cleanCells = rawCells.map(function (c) {
+          return sanitizePdfLine(c).replace(/\s*\|\s*/g, "\n");
+        });
+        tableRows.push(cleanCells);
+        continue;
+      }
+      flushTable();
+      const headingMatch = trimmed.match(/^(#{1,4})\s+(.*)/);
+      if (headingMatch) {
+        blocks.push({ type: "heading", level: headingMatch[1].length, text: sanitizePdfLine(headingMatch[2]) });
+      } else {
+        blocks.push({ type: "text", text: sanitizePdfLine(trimmed) });
+      }
+    }
+    flushTable();
+    return blocks;
+  }
+
+  async function buildRealDownloadableDocument(title, bodyMarkdown, format, logoDataUrl, instInfo) {
+    const blocks = parseMarkdownBlocks(bodyMarkdown);
 
     if (format === "docx" || !window.jspdf) {
-      const htmlDoc = "<html><head><meta charset='utf-8'><title>" + title + "</title></head>" +
-        "<body style='font-family:Calibri,Arial,sans-serif;line-height:1.6;padding:40px;'>" +
-        (logoDataUrl ? "<div style='text-align:center;margin-bottom:12px;'><img src='" + logoDataUrl + "' width='72' height='72'/></div>" : "") +
-        (isMustPaper ? "<h2 style='text-align:center;margin:0;'>MALAWI UNIVERSITY OF SCIENCE AND TECHNOLOGY (MUST)</h2><hr/>" : "") +
-        "<h1>" + title + "</h1>" +
-        cleanLines.map(function (l) { return l.trim() ? "<p>" + l.replace(/</g, "&lt;") + "</p>" : "<br/>"; }).join("") +
-        "</body></html>";
-      const blob = new Blob([htmlDoc], { type: "application/msword" });
+      const htmlParts = [];
+      if (logoDataUrl) htmlParts.push("<div style='text-align:center;margin-bottom:10px;'><img src='" + logoDataUrl + "' width='74' height='74'/></div>");
+      if (instInfo) htmlParts.push("<h2 style='text-align:center;margin:0 0 6px;'>" + instInfo.name + "</h2><hr/>");
+      htmlParts.push("<h1 style='text-align:center;font-size:18pt;'>" + title + "</h1>");
+      blocks.forEach(function (b) {
+        if (b.type === "heading") htmlParts.push("<h3>" + b.text + "</h3>");
+        else if (b.type === "rule") htmlParts.push("<hr/>");
+        else if (b.type === "table") {
+          let t = "<table border='1' cellspacing='0' cellpadding='6' style='width:100%;border-collapse:collapse;margin:10px 0;'><thead><tr>" +
+            b.head[0].map(function (h) { return "<th style='background:#eef2ff;'>" + h + "</th>"; }).join("") + "</tr></thead><tbody>";
+          b.body.forEach(function (r) {
+            t += "<tr>" + r.map(function (c) { return "<td>" + c.replace(/\n/g, "<br/>") + "</td>"; }).join("") + "</tr>";
+          });
+          htmlParts.push(t + "</tbody></table>");
+        } else if (b.type === "text") {
+          htmlParts.push("<p>" + b.text + "</p>");
+        }
+      });
+      const fullHtml = "<html><head><meta charset='utf-8'><title>" + title + "</title></head><body style='font-family:Calibri,Arial,sans-serif;line-height:1.55;padding:36px;'>" + htmlParts.join("") + "</body></html>";
+      const blob = new Blob([fullHtml], { type: "application/msword" });
       return {
         url: URL.createObjectURL(blob),
-        filename: title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40) + ".doc"
+        filename: title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 48) + ".doc"
       };
     }
 
@@ -1225,51 +1333,89 @@
 
     if (logoDataUrl) {
       try {
-        doc.addImage(logoDataUrl, "PNG", (pageWidth - 20) / 2, y, 20, 20);
-        y += 24;
+        const imgFmt = logoDataUrl.startsWith("data:image/jpeg") ? "JPEG" : "PNG";
+        doc.addImage(logoDataUrl, imgFmt, (pageWidth - 22) / 2, y, 22, 22);
+        y += 26;
       } catch (e) {}
     }
 
-    if (isMustPaper) {
+    if (instInfo) {
       doc.setFont("helvetica", "bold");
       doc.setFontSize(13);
-      doc.text("MALAWI UNIVERSITY OF SCIENCE AND TECHNOLOGY (MUST)", pageWidth / 2, y, { align: "center" });
-      y += 6;
-      doc.setFontSize(10);
-      doc.setFont("helvetica", "normal");
-      doc.text("Bingu School of Culture and Heritage / Academy of Medical & Management Sciences", pageWidth / 2, y, { align: "center" });
-      y += 5;
+      const instLines = doc.splitTextToSize(instInfo.name, usableWidth);
+      doc.text(instLines, pageWidth / 2, y, { align: "center" });
+      y += instLines.length * 6 + 2;
+      doc.setDrawColor(60, 60, 80);
       doc.setLineWidth(0.5);
       doc.line(margin, y, pageWidth - margin, y);
-      y += 8;
+      y += 7;
     }
 
     doc.setFont("helvetica", "bold");
     doc.setFontSize(14);
-    const titleLines = doc.splitTextToSize(title.toUpperCase(), usableWidth);
+    const titleLines = doc.splitTextToSize(title, usableWidth);
     doc.text(titleLines, pageWidth / 2, y, { align: "center" });
-    y += titleLines.length * 7 + 4;
+    y += titleLines.length * 6.5 + 3;
+    doc.setDrawColor(180, 180, 200);
+    doc.setLineWidth(0.3);
+    doc.line(margin, y, pageWidth - margin, y);
+    y += 7;
 
-    doc.setFont("helvetica", "normal");
-    doc.setFontSize(11);
-
-    for (let i = 0; i < cleanLines.length; i++) {
-      const rawLine = cleanLines[i].trim();
-      if (!rawLine) {
-        y += 4;
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks[i];
+      if (blk.type === "space") {
+        y += 3;
         if (y > pageHeight - 18) { doc.addPage(); y = 18; }
         continue;
       }
-      const isSectionHeader = /^(SECTION\s+[A-Z]|QUESTION\s+\d+|PART\s+[A-Z0-9]+|REFERENCES|RECOMMENDED\s+AUTHORS|INTRODUCTION|CONCLUSION|INSTRUCTIONS)/i.test(rawLine);
-      doc.setFont("helvetica", isSectionHeader ? "bold" : "normal");
-      const wrapped = doc.splitTextToSize(rawLine, usableWidth);
+      if (blk.type === "rule") {
+        if (y > pageHeight - 20) { doc.addPage(); y = 18; }
+        doc.setDrawColor(200, 200, 215);
+        doc.setLineWidth(0.25);
+        doc.line(margin, y, pageWidth - margin, y);
+        y += 5;
+        continue;
+      }
+      if (blk.type === "table" && typeof doc.autoTable === "function") {
+        doc.autoTable({
+          startY: y,
+          head: blk.head,
+          body: blk.body,
+          margin: { left: margin, right: margin },
+          styles: { font: "helvetica", fontSize: 9.5, cellPadding: 3, overflow: "linebreak", textColor: [20, 20, 30] },
+          headStyles: { fillColor: [49, 46, 129], textColor: [255, 255, 255], fontStyle: "bold" },
+          alternateRowStyles: { fillColor: [245, 247, 255] },
+          theme: "grid"
+        });
+        y = (doc.lastAutoTable && doc.lastAutoTable.finalY ? doc.lastAutoTable.finalY : y + 20) + 6;
+        continue;
+      }
+
+      const rawText = blk.text || "";
+      if (!rawText) continue;
+      if (i === 0 && rawText.toLowerCase() === title.toLowerCase()) continue;
+
+      const isHeader = blk.type === "heading" ||
+        /^(SECTION\s+[A-Z]|QUESTION\s+\d+|PART\s+[A-Z0-9]+|REFERENCES|RECOMMENDED\s+AUTHORS|INTRODUCTION|CONCLUSION|INSTRUCTIONS|\d+\.\s+[A-Z])/i.test(rawText);
+
+      if (isHeader) {
+        y += 2;
+        if (y > pageHeight - 22) { doc.addPage(); y = 18; }
+        doc.setFont("helvetica", "bold");
+        doc.setFontSize(11.5);
+      } else {
+        doc.setFont("helvetica", "normal");
+        doc.setFontSize(10.5);
+      }
+
+      const wrapped = doc.splitTextToSize(rawText, usableWidth);
       for (let j = 0; j < wrapped.length; j++) {
         if (y > pageHeight - 18) {
           doc.addPage();
           y = 18;
         }
         doc.text(wrapped[j], margin, y);
-        y += 6;
+        y += isHeader ? 6 : 5.5;
       }
     }
 
@@ -1277,17 +1423,17 @@
     for (let p = 1; p <= totalPages; p++) {
       doc.setPage(p);
       doc.setFont("helvetica", "italic");
-      doc.setFontSize(9);
-      doc.text("Generated by Yaza AI (4.00 GPA Standard)  |  Page " + p + " of " + totalPages, pageWidth / 2, pageHeight - 10, { align: "center" });
+      doc.setFontSize(8.5);
+      doc.setTextColor(110, 110, 125);
+      doc.text("Prepared with Yaza AI  |  Page " + p + " of " + totalPages, pageWidth / 2, pageHeight - 10, { align: "center" });
     }
 
     const pdfBlob = doc.output("blob");
     return {
       url: URL.createObjectURL(pdfBlob),
-      filename: title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 40) + ".pdf"
+      filename: title.replace(/[^a-zA-Z0-9_-]+/g, "_").slice(0, 48) + ".pdf"
     };
   }
-
   function parseMediaIntent(text) {
     const clean = text.trim();
     const lower = clean.toLowerCase();
@@ -1460,17 +1606,24 @@
       userInput.value = "";
       sendBtn.disabled = true;
 
-      const loading = appendBubble("📄 Drafting 4.00-GPA academic document & compiling A4 " + docIntent.format.toUpperCase() + "...", "ai");
+      const loading = appendBubble("📄 Drafting lecturer-grade academic document & formatting A4 " + docIntent.format.toUpperCase() + "...", "ai");
       try {
         const token = await getValidIdToken();
-        const docPrompt = [
-          "Write a comprehensive, cleanly structured, publication-ready academic document for this request: \"" + docIntent.rawRequest + "\".",
-          "Rules:",
-          "- Do NOT include conversational intro or outro text (no 'Here is your PDF'). Start directly with the document title.",
-          "- If it is an exam or question paper, include official university exam instructions, time allowed, total marks, and clear Sections (Section A, Section B, Section C) with mark allocations.",
-          "- If it is a study guide or topic explanation (such as Accounting Cycle, Business Management, Entrepreneurship, or Marketing), explain every step thoroughly with examples and include a 'Recommended Authors & Textbooks' section citing real authoritative scholars.",
-          "- Use plain clean headings and numbered/bulleted lists (no raw HTML or base64)."
-        ].join("\n");
+        const docPrompt = docIntent.isRevision
+          ? [
+              "Revise the following existing academic document according to this instruction: \"" + docIntent.rawRequest + "\".",
+              "Keep all other accurate sections intact, use clean Markdown tables (no <br> HTML tags inside cells), and start directly with the document title:",
+              "",
+              lastGeneratedDoc.content
+            ].join("\n")
+          : [
+              "Write a comprehensive, lecturer-grade, publication-ready academic document for this request: \"" + docIntent.rawRequest + "\".",
+              "Formatting & Academic Quality Rules:",
+              "- Start directly with the clean Document Title on Line 1 (no 'Here is your PDF' intro).",
+              "- Use clean Markdown tables (| Column 1 | Column 2 |) for accounting journal entries, trial balances, or grading rubrics, and NEVER put <br> tags or arrows inside table cells.",
+              "- If it is an exam or question paper, include official university exam instructions, duration, total marks, and clear Sections (Section A, Section B, Section C) with mark allocations.",
+              "- If it is a study guide or assignment topic (such as Accounting Cycle, Business Management, Entrepreneurship, or Marketing), provide thorough step-by-step explanations, accurate double-entry examples, and a 'Recommended Authors & Textbooks' section citing real authoritative scholars."
+            ].join("\n");
 
         const res = await fetch("/.netlify/functions/chat", {
           method: "POST",
@@ -1486,11 +1639,18 @@
         });
 
         const data = await res.json();
-        const docContent = (data.reply || "Blank A4 Document").trim();
+        const docContent = (data.reply || "Academic Document").trim();
         const firstLineTitle = docContent.split("\n").find(function (l) { return l.trim().length > 2; }) || "Yaza_AI_Document";
-        const cleanTitle = firstLineTitle.replace(/^[#*\s]+|[*]+$/g, "").slice(0, 75);
-        const logoUrl = await loadLogoDataUrl(customLogo);
-        const builtDoc = await buildRealDownloadableDocument(cleanTitle, docContent, docIntent.format, logoUrl, docIntent.wantsMustLogo);
+        const cleanTitle = sanitizePdfLine(firstLineTitle).replace(/^[#*\s]+|[*]+$/g, "").slice(0, 120);
+        const logoUrl = await resolveDocumentLogo(customLogo, docIntent.instInfo, token);
+        const builtDoc = await buildRealDownloadableDocument(cleanTitle, docContent, docIntent.format, logoUrl, docIntent.instInfo);
+
+        lastGeneratedDoc = {
+          title: cleanTitle,
+          content: docContent,
+          format: docIntent.format,
+          instInfo: docIntent.instInfo
+        };
 
         loading.row.remove();
         const row = document.createElement("div");
@@ -1498,7 +1658,7 @@
         const b = document.createElement("div");
         b.className = "msg";
         b.innerHTML = "<strong>📄 " + cleanTitle.replace(/</g, "&lt;") + "</strong>" +
-          "<p style='margin-top:6px;color:#cbd5e1;'>Your formatted A4 " + docIntent.format.toUpperCase() + " document is ready with academic citations" + (docIntent.wantsMustLogo ? " and official MUST header/logo placement." : ".") + "</p>" +
+          "<p style='margin-top:6px;color:#cbd5e1;'>Your formatted A4 " + docIntent.format.toUpperCase() + " document is ready with structured tables and academic citations" + (docIntent.instInfo ? " for <strong>" + docIntent.instInfo.name + "</strong>." : ".") + "</p>" +
           "<a href='" + builtDoc.url + "' download='" + builtDoc.filename + "' class='img-dl-btn'>⬇ Download " + builtDoc.filename + "</a>";
         row.appendChild(b);
         const newIdx = s.messages.length;
