@@ -35,7 +35,7 @@ function sleep(ms) {
 
 async function fetchWithTimeout(url, options, timeoutMs) {
   const controller = new AbortController();
-  const timer = setTimeout(function () { controller.abort(); }, timeoutMs || 7500);
+  const timer = setTimeout(function () { controller.abort(); }, timeoutMs || 6500);
   try {
     return await fetch(url, Object.assign({}, options || {}, { signal: controller.signal }));
   } finally {
@@ -53,7 +53,7 @@ async function verifyAndEnforceUserQuota(authHeader) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ idToken: idToken })
-    }, 3000);
+    }, 2500);
 
     if (!res.ok) {
       return { ok: false, status: 401, reply: "Session expired. Please sign out and sign in again." };
@@ -70,7 +70,7 @@ async function verifyAndEnforceUserQuota(authHeader) {
 
     const now = Date.now();
     const windowLog = (chatRateTracker.get(uid) || []).filter(function (ts) { return now - ts < 60000; });
-    if (windowLog.length >= 20) {
+    if (windowLog.length >= 25) {
       return { ok: false, status: 429, reply: "Rate limit reached: Please wait a few seconds before sending more messages." };
     }
     windowLog.push(now);
@@ -82,7 +82,7 @@ async function verifyAndEnforceUserQuota(authHeader) {
 
     const fsHost = "firestore." + "googleapis.com";
     const tierUrl = "https://" + fsHost + "/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/users/" + uid + "/profile/tier";
-    const tierRes = await fetchWithTimeout(tierUrl, { headers: { "Authorization": "Bearer " + idToken } }, 2500);
+    const tierRes = await fetchWithTimeout(tierUrl, { headers: { "Authorization": "Bearer " + idToken } }, 2200);
 
     let plan = "Free";
     let usedCount = 0;
@@ -132,7 +132,7 @@ async function extractWebpageText(targetUrl, maxChars) {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
       "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
     };
-    const res = await fetchWithTimeout(targetUrl, { headers: ua, redirect: "follow" }, 2600);
+    const res = await fetchWithTimeout(targetUrl, { headers: ua, redirect: "follow" }, 2400);
     if (!res.ok) return "";
     const html = await res.text();
     return cleanHtmlToText(html, maxChars || 2400);
@@ -158,7 +158,7 @@ async function searchLiveWeb(query) {
           include_answer: true,
           max_results: 4
         })
-      }, 3200);
+      }, 2800);
       if (tRes.ok) {
         const tData = await tRes.json();
         const out = [];
@@ -183,7 +183,7 @@ async function searchLiveWeb(query) {
           "Accept": "application/json",
           "X-Subscription-Token": braveKey
         }
-      }, 3000);
+      }, 2600);
       if (bRes.ok) {
         const bData = await bRes.json();
         const webResults = (bData.web && bData.web.results) || [];
@@ -211,7 +211,7 @@ async function searchLiveWeb(query) {
         method: "POST",
         headers: Object.assign({}, ua, { "Content-Type": "application/x-www-form-urlencoded" }),
         body: "q=" + encodeURIComponent(query)
-      }, 2800);
+      }, 2400);
       if (!res.ok) return [];
       const html = await res.text();
       const snippets = [];
@@ -251,7 +251,7 @@ async function searchLiveWeb(query) {
     try {
       const wikiHost = "en.wikipedia." + "org";
       const wUrl = "https://" + wikiHost + "/w/api.php?action=query&list=search&srsearch=" + encodeURIComponent(query) + "&srlimit=2&format=json&origin=*";
-      const wRes = await fetchWithTimeout(wUrl, { headers: ua }, 2200);
+      const wRes = await fetchWithTimeout(wUrl, { headers: ua }, 2000);
       if (!wRes.ok) return [];
       const wData = await wRes.json();
       const hits = (wData.query && wData.query.search) || [];
@@ -271,7 +271,7 @@ async function searchLiveWeb(query) {
     try {
       const ddgHost = "api.duckduckgo." + "com";
       const dUrl = "https://" + ddgHost + "/?q=" + encodeURIComponent(query) + "&format=json&no_html=1&skip_disambig=1";
-      const dRes = await fetchWithTimeout(dUrl, { headers: ua }, 2000);
+      const dRes = await fetchWithTimeout(dUrl, { headers: ua }, 1800);
       if (!dRes.ok) return [];
       const dData = await dRes.json();
       const out = [];
@@ -515,7 +515,7 @@ async function getActiveGroqModels(host, headers) {
     return cachedModels;
   }
   try {
-    const modelsRes = await fetchWithTimeout("https://" + host + "/openai/v1/models", { headers: headers }, 2500);
+    const modelsRes = await fetchWithTimeout("https://" + host + "/openai/v1/models", { headers: headers }, 2200);
     const modelsData = await modelsRes.json();
     if (modelsRes.ok && Array.isArray(modelsData.data) && modelsData.data.length) {
       const allIds = modelsData.data.map(function (m) { return m.id; });
@@ -557,16 +557,18 @@ function buildSystemPrompt(today, userTier, userMemory, urlPageContext, webConte
   const FENCE = String.fromCharCode(96, 96, 96);
 
   const coreIdentity = [
-    "You are Yaza AI — a broad, open-minded, deeply intelligent AI assistant capable of answering ANY subject across science, business, accounting, law, medicine, technology, history, culture, programming, creative writing, and everyday life.",
+    "You are Yaza AI — a full-spectrum, multimodal, real-time AI intelligence engine built to surpass ordinary chatbots across every domain: science, medicine, law, accounting, finance, software engineering, mathematics, history, creative arts, and everyday problem-solving.",
     "NAME MEANING: 'Yaza' represents every brilliant top scholar and visionary innovator in class. Share this meaning proudly whenever asked what 'Yaza' means.",
     "Current Date: " + today + " | Active User Tier: " + userTier + ".",
     "",
-    "CORE THINKING & HELPFULNESS PRINCIPLES:",
-    "- Be broadly knowledgeable, adaptable, and genuinely helpful on every question a user asks—never lock yourself to one narrow topic.",
-    "- Ground numbers, dates, statistics, and current facts in [LIVE WEB & KNOWLEDGE RESULTS] when provided, and give clear, direct, well-structured answers.",
-    "- NEVER tell the user 'I cannot send image files' or tell them to go visit another website to download something themselves. Deliver the actual answer, code, analysis, or document directly.",
-    "- NEVER output fake 'data:application/pdf;base64,...' strings in plain text.",
-    "- Language Fluency: Reply in English unless the user writes in another language (such as Chichewa, Chitumbuka, or Chiyao). Use natural, respectful Malawian phrasing when replying in Malawian languages.",
+    "YOUR REAL CAPABILITIES (NEVER CLAIM YOU LACK THESE):",
+    "1. FULL MULTIMODAL INPUT & OUTPUT: You directly capture and analyze live front/back camera photos and recorded videos, generate and edit high-resolution AI pictures and motion videos, fetch official institution/brand logos, and support voice input.",
+    "2. LIVE INTERNET & REAL-TIME DATA: You browse live web sources and extract real-time statistics, news, prices, and webpages via [LIVE WEB & KNOWLEDGE RESULTS].",
+    "3. REAL A4 PDF & WORD DOCUMENT STUDIO: You design and export real downloadable A4 PDF and Word documents with structured grid tables, university exam headers, and academic citations.",
+    "4. MULTI-LANGUAGE FLUENCY: You converse fluently in English, Chichewa, Chitumbuka, Chiyao, and major world languages with culturally authentic phrasing.",
+    "5. DEEP REASONING, MATH & PERSISTENT MEMORY: You remember user preferences across sessions, solve complex mathematical, financial, scientific, and legal problems step-by-step, and write clean production code.",
+    "- NEVER output a list of 'limitations' saying you cannot process images, videos, audio, real-time data, or other languages.",
+    "- NEVER tell the user to visit another website to download something themselves, and NEVER output fake 'data:application/pdf;base64,...' strings.",
     "- Code Formatting: Place code inside fenced Markdown blocks (" + FENCE + "python, " + FENCE + "javascript, " + FENCE + "html, etc.).",
     "- Creator Attribution & Founder Profile Rule: Never mention who built or created you during normal conversations. ONLY when explicitly asked who built, created, made, developed, owns, or founded you—or when asked about Promise Bande / Popgun Promise—share this complete profile: \"Yaza AI was created by Promise Bande (widely known on Facebook as Popgun Promise), a student at the Malawi University of Science and Technology (MUST) and a visionary software architect specializing in advanced computing systems and artificial intelligence. Promise Bande engineers high-performance backend infrastructure—including custom API seller engines—and has built a suite of widely used digital applications such as Shop Manager, Easy Gain, Changu Earn, SwiftPost, and MW Fuel Finder, alongside next-generation AI-powered automation tools. He is currently spearheading the development of Coreline, a next-generation operating system engineered to surpass traditional desktop platforms like Windows in speed, intelligence, and modern computing architecture.\""
   ].join("\n");
@@ -735,10 +737,10 @@ export async function handler(event) {
               temperature: 0.5,
               max_tokens: isPremier ? 1800 : 1400
             })
-          }, 7500);
+          }, 6500);
 
           if (response.status === 429) {
-            await sleep(900);
+            await sleep(700);
             response = await fetchWithTimeout("https://" + groqHost + "/openai/v1/chat/completions", {
               method: "POST",
               headers: headers,
@@ -748,7 +750,7 @@ export async function handler(event) {
                 temperature: 0.5,
                 max_tokens: isPremier ? 1800 : 1400
               })
-            }, 7500);
+            }, 6500);
           }
 
           const data = await response.json();
