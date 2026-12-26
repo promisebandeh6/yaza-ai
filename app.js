@@ -442,6 +442,32 @@
     });
   }
 
+  function scrollToElementTop(el) {
+    if (!el) return;
+    requestAnimationFrame(function () {
+      const boxRect = chatBox.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      chatBox.scrollTop += (elRect.top - boxRect.top) - 14;
+    });
+  }
+
+  function startThinkingProgress(bubbleEl, mode) {
+    const steps = mode === "web"
+      ? ["🔍 Searching live sources...", "📊 Verifying facts & numbers...", "✍️ Structuring clear answer..."]
+      : mode === "vision"
+        ? ["👁️ Inspecting visual details...", "🧠 Analyzing context...", "✍️ Preparing explanation..."]
+        : ["🧠 Analyzing your request...", "⚡ Organizing key insights...", "✍️ Writing response..."];
+    let idx = 0;
+    bubbleEl.innerHTML = "<span style='color:#c4b5fd;font-weight:600;'>" + steps[0] + "</span>";
+    const timer = setInterval(function () {
+      idx = (idx + 1) % steps.length;
+      bubbleEl.innerHTML = "<span style='color:#c4b5fd;font-weight:600;'>" + steps[idx] + "</span>";
+    }, 1100);
+    return function stop() {
+      clearInterval(timer);
+    };
+  }
+
   function saveSessions() {
     try { localStorage.setItem("yaza_sessions", JSON.stringify(sessions)); } catch (e) {}
     if (currentUser && currentId && currentUser.idToken) {
@@ -699,6 +725,32 @@
     });
   }
 
+  function streamMarkdownLineByLine(bubbleEl, rowEl, fullMd, onComplete) {
+    const lines = String(fullMd || "").split("\n");
+    if (lines.length <= 2) {
+      renderSimpleMarkdown(bubbleEl, fullMd);
+      scrollToElementTop(rowEl);
+      if (onComplete) onComplete();
+      return;
+    }
+
+    let currentLine = 1;
+    renderSimpleMarkdown(bubbleEl, lines.slice(0, 1).join("\n"));
+    scrollToElementTop(rowEl);
+
+    const stepSize = lines.length > 45 ? 3 : (lines.length > 20 ? 2 : 1);
+    const interval = setInterval(function () {
+      currentLine += stepSize;
+      if (currentLine >= lines.length) {
+        clearInterval(interval);
+        renderSimpleMarkdown(bubbleEl, fullMd);
+        if (onComplete) onComplete();
+        return;
+      }
+      renderSimpleMarkdown(bubbleEl, lines.slice(0, currentLine).join("\n"));
+    }, 55);
+  }
+
   function appendBubble(text, sender, scroll, userImg, msgKey, userVid) {
     if (scroll === undefined) scroll = true;
     const row = document.createElement("div");
@@ -740,7 +792,10 @@
       row.appendChild(createMetaFeedbackBar(msgKey, text));
     }
     chatBox.appendChild(row);
-    if (scroll) scrollChatToBottom();
+    if (scroll) {
+      if (sender === "ai") scrollToElementTop(row);
+      else scrollChatToBottom();
+    }
     return { row: row, bubble: b };
   }
 
@@ -774,7 +829,7 @@
       row.appendChild(createMetaFeedbackBar(msgKey, "Generated Picture: " + promptText));
     }
     chatBox.appendChild(row);
-    if (scroll) scrollChatToBottom();
+    if (scroll) scrollToElementTop(row);
   }
 
   function renderChat() {
@@ -1646,12 +1701,12 @@
       userInput.value = "";
       sendBtn.disabled = true;
 
-      const loading = appendBubble("📄 Drafting academic document & formatting A4 " + docIntent.format.toUpperCase() + "...", "ai");
+      const loading = appendBubble("📄 Drafting document & formatting A4 " + docIntent.format.toUpperCase() + "...", "ai");
       try {
         const token = await getValidIdToken();
         const docPrompt = docIntent.isRevision
           ? [
-              "Revise the following existing academic document according to this instruction: \"" + docIntent.rawRequest + "\".",
+              "Revise the following existing document according to this instruction: \"" + docIntent.rawRequest + "\".",
               "Keep all other accurate sections intact, use clean Markdown tables (no <br> HTML tags inside cells), and start directly with the document title:",
               "",
               lastGeneratedDoc.content
@@ -1704,7 +1759,7 @@
         const newIdx = s.messages.length;
         row.appendChild(createMetaFeedbackBar(s.id + "_" + newIdx, cleanTitle + "\n\n" + docContent));
         chatBox.appendChild(row);
-        scrollChatToBottom();
+        scrollToElementTop(row);
 
         s.messages.push({ role: "assistant", content: "Generated Document: **" + cleanTitle + "** (" + builtDoc.filename + ")" });
         saveSessions();
@@ -1847,7 +1902,10 @@
     userInput.value = "";
     sendBtn.disabled = true;
 
-    const pending = appendBubble("Thinking...", "ai");
+    const pending = appendBubble("Thinking...", "ai", true);
+    const thinkingMode = imgSend ? "vision" : (/\b(how many|who|what|when|where|latest|news|2025|2026|price|score|stats)\b/i.test(aiPromptText) ? "web" : "general");
+    const stopThinking = startThinkingProgress(pending.bubble, thinkingMode);
+
     try {
       let idToken = await getValidIdToken();
       const payload = JSON.stringify({
@@ -1891,6 +1949,8 @@
         });
       }
 
+      stopThinking();
+
       if (res.status === 401) {
         applyAuthUser(null);
         return;
@@ -1915,12 +1975,13 @@
         return;
       }
 
-      renderSimpleMarkdown(pending.bubble, reply);
-      pending.row.appendChild(createMetaFeedbackBar(mKey, reply));
-      scrollChatToBottom();
+      streamMarkdownLineByLine(pending.bubble, pending.row, reply, function () {
+        pending.row.appendChild(createMetaFeedbackBar(mKey, reply));
+      });
       s.messages.push({ role: "assistant", content: reply });
       saveSessions();
     } catch (err) {
+      stopThinking();
       const isLocal = window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1";
       pending.bubble.textContent = isLocal
         ? "Backend server offline. Run 'netlify dev' in your terminal."
